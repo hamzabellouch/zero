@@ -10,7 +10,7 @@
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
-    setWindowTitle(QString::fromWCharArray(L"Zero 0.0.3-beta (Cross-Platform)"));
+    setWindowTitle(QString::fromWCharArray(L"Zero 0.0.4-beta (Cross-Platform)"));
     resize(1120, 700);
 
     m_scanner = ZeroCore::IAppScanner::CreatePlatformScanner();
@@ -134,7 +134,7 @@ void MainWindow::setupUi() {
     });
     menuHelp->addSeparator();
     menuHelp->addAction(tr("&About Zero..."), [this]() {
-        QMessageBox::about(this, tr("About Zero"), tr("Zero 0.0.3-beta\n\nCross-Platform Standalone Uninstaller and Task Manager.\nC++ & Qt."));
+        QMessageBox::about(this, tr("About Zero"), tr("Zero 0.0.4-beta\n\nCross-Platform Standalone Uninstaller and Task Manager.\nC++ & Qt."));
     });
 }
 

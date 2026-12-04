@@ -2915,7 +2915,7 @@ namespace {
                 Updater::CheckForUpdates(hWnd);
                 return 0;
             case IDM_HELP_ABOUT:
-                MessageBoxW(hWnd, L"Zero 0.0.3-beta (Portable)\n\nFast, lightweight standalone uninstaller and leftover cleaner.\nNative C++ Win32.",
+                MessageBoxW(hWnd, L"Zero 0.0.4-beta (Portable)\n\nFast, lightweight standalone uninstaller and leftover cleaner.\nNative C++ Win32.",
                             L"About Zero", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
@@ -3039,6 +3039,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     // Initialize COM
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
+    // Clean up any leftover executable from a previous in-place update
+    Updater::CleanupOldExecutable();
+
     // Initialize GDI+ for crisp PNG and high-DPI icon handling
     ULONG_PTR gdiplusToken = 0;
     Gdiplus::GdiplusStartupInput gdiplusStartupInput;
@@ -3096,7 +3099,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     g_hWndMain = CreateWindowExW(
         0,
         MAIN_CLASS,
-        L"Zero 0.0.3-beta",
+        L"Zero 0.0.4-beta",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         posX, posY, initWidth, initHeight,
         nullptr, nullptr, hInstance, nullptr

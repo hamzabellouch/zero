@@ -20,6 +20,9 @@ public:
     // Check for updates asynchronously and display the Midnight Navy dark update dialog
     static void CheckForUpdates(HWND hWndParent, bool silentIfLatest = false);
 
+    // Remove leftover Zero.old.exe from a previous in-place update
+    static void CleanupOldExecutable();
+
     // Metadata constants
     static const wchar_t* GetCurrentVersion();
     static const wchar_t* GetRepoUrl();

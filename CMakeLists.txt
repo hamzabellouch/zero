@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Zero VERSION 0.0.3 LANGUAGES CXX)
+project(Zero VERSION 0.0.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -102,7 +102,7 @@ if(Qt6_FOUND OR Qt5_FOUND)
                 MACOSX_BUNDLE TRUE
                 MACOSX_BUNDLE_BUNDLE_NAME "Zero"
                 MACOSX_BUNDLE_BUNDLE_IDENTIFIER "com.zero.uninstaller"
-                MACOSX_BUNDLE_SHORT_VERSION_STRING "0.0.3"
+                MACOSX_BUNDLE_SHORT_VERSION_STRING "0.0.4"
             )
         elseif(UNIX)
             set_target_properties(Zero-CrossPlatform PROPERTIES
@@ -122,7 +122,7 @@ endif()
 # ==============================================================================
 set(CPACK_PACKAGE_NAME "Zero")
 set(CPACK_PACKAGE_VENDOR "Zero")
-set(CPACK_PACKAGE_VERSION "0.0.3")
+set(CPACK_PACKAGE_VERSION "0.0.4")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Fast, lightweight standalone uninstaller and leftover cleaner.")
 
 if(APPLE)

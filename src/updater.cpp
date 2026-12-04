@@ -23,7 +23,7 @@
 #pragma comment(lib, "shlwapi.lib")
 
 namespace {
-    const wchar_t* CURRENT_VERSION_STR = L"0.0.3-beta";
+    const wchar_t* CURRENT_VERSION_STR = L"0.0.4-beta";
     const wchar_t* GITHUB_REPO_URL      = L"https://github.com/hamzabellouch/zero";
     const wchar_t* GITHUB_RELEASES_URL  = L"https://github.com/hamzabellouch/zero/releases";
     const wchar_t* GITHUB_API_URL       = L"https://api.github.com/repos/hamzabellouch/zero/releases/latest";
@@ -486,7 +486,7 @@ namespace {
     }
 
     void CheckThreadProc(UpdateContext* ctx) {
-        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.3", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.4", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
         if (!hInternet) {
             ctx->releaseInfo.checkSucceeded = false;
             ctx->releaseInfo.errorMessage = L"Failed to initialize network interface.";
@@ -502,7 +502,7 @@ namespace {
         HINTERNET hUrl = InternetOpenUrlW(
             hInternet,
             GITHUB_API_URL,
-            L"User-Agent: Zero-Updater/0.0.3\r\nAccept: application/vnd.github.v3+json\r\n",
+            L"User-Agent: Zero-Updater/0.0.4\r\nAccept: application/vnd.github.v3+json\r\n",
             -1,
             flags,
             0
@@ -625,7 +625,7 @@ namespace {
         DeleteFileW(tmpFile.c_str());
         DeleteFileW(newExePath.c_str());
 
-        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.3", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.4", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
         if (!hInternet) {
             {
                 std::lock_guard<std::mutex> lk(ctx->mtx);
@@ -647,7 +647,7 @@ namespace {
 
         for (int redirectCount = 0; redirectCount < 5; ++redirectCount) {
             hUrl = InternetOpenUrlW(hInternet, currentUrl.c_str(),
-                                    L"User-Agent: Zero-Updater/0.0.3\r\n", -1,
+                                    L"User-Agent: Zero-Updater/0.0.4\r\n", -1,
                                     INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0);
             if (!hUrl) break;
 
@@ -745,14 +745,11 @@ namespace {
             std::wstring stagingDir = std::wstring(dirPath) + L"\\Zero_staging";
             CreateDirectoryW(stagingDir.c_str(), NULL);
 
-            std::wstring tarCmd = L"tar.exe -xf \"" + tmpFile + L"\" -C \"" + stagingDir + L"\"";
-            bool ok = RunHiddenProcess(tarCmd);
-
-            if (!ok) {
-                std::wstring psCmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '" +
-                                     tmpFile + L"' -DestinationPath '" + stagingDir + L"' -Force\"";
-                RunHiddenProcess(psCmd);
-            }
+            wchar_t sysDir[MAX_PATH] = { 0 };
+            GetSystemDirectoryW(sysDir, MAX_PATH);
+            std::wstring tarExe = std::wstring(sysDir) + L"\\tar.exe";
+            std::wstring tarCmd = L"\"" + tarExe + L"\" -xf \"" + tmpFile + L"\" -C \"" + stagingDir + L"\"";
+            RunHiddenProcess(tarCmd);
 
             std::wstring extractedExe = stagingDir + L"\\Zero.exe";
             if (GetFileAttributesW(extractedExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -953,33 +950,50 @@ namespace {
                 InvalidateRect(hWnd, nullptr, FALSE);
                 UpdateWindow(hWnd);
 
-                // Launch self-replacer process and exit
+                // Native Win32 in-place replacement (no cmd.exe / hidden shell):
+                // Windows allows renaming a running executable, so we move the running
+                // binary aside to Zero.old.exe, place Zero.new.exe at Zero.exe, and launch it.
                 wchar_t szExePath[MAX_PATH];
                 GetModuleFileNameW(NULL, szExePath, MAX_PATH);
 
+                wchar_t szDirPath[MAX_PATH];
+                wcscpy_s(szDirPath, szExePath);
+                PathRemoveFileSpecW(szDirPath);
+
                 wchar_t szNewExePath[MAX_PATH];
-                wcscpy_s(szNewExePath, szExePath);
-                PathRemoveFileSpecW(szNewExePath);
+                wcscpy_s(szNewExePath, szDirPath);
                 PathAppendW(szNewExePath, L"Zero.new.exe");
 
-                std::wstring cmd = L"cmd.exe /c timeout /t 1 /nobreak >nul & move /y \"" +
-                                   std::wstring(szNewExePath) + L"\" \"" + std::wstring(szExePath) +
-                                   L"\" & start \"\" \"" + std::wstring(szExePath) + L"\"";
+                wchar_t szOldExePath[MAX_PATH];
+                wcscpy_s(szOldExePath, szDirPath);
+                PathAppendW(szOldExePath, L"Zero.old.exe");
 
-                STARTUPINFOW si = { sizeof(si) };
-                si.dwFlags = STARTF_USESHOWWINDOW;
-                si.wShowWindow = SW_HIDE;
-                PROCESS_INFORMATION pi = { 0 };
+                DeleteFileW(szOldExePath);
 
-                std::vector<wchar_t> cmdBuffer(cmd.begin(), cmd.end());
-                cmdBuffer.push_back(L'\0');
-
-                if (CreateProcessW(NULL, cmdBuffer.data(), NULL, NULL, FALSE,
-                                   CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
-                    CloseHandle(pi.hProcess);
-                    CloseHandle(pi.hThread);
-                    ExitProcess(0);
+                bool replaced = false;
+                if (MoveFileExW(szExePath, szOldExePath, MOVEFILE_REPLACE_EXISTING)) {
+                    if (MoveFileExW(szNewExePath, szExePath, MOVEFILE_REPLACE_EXISTING)) {
+                        replaced = true;
+                    } else {
+                        // Roll back so the user is never left without Zero.exe
+                        MoveFileW(szOldExePath, szExePath);
+                    }
                 }
+
+                if (replaced) {
+                    STARTUPINFOW si = { sizeof(si) };
+                    PROCESS_INFORMATION pi = { 0 };
+                    if (CreateProcessW(szExePath, NULL, NULL, NULL, FALSE, 0, NULL, szDirPath, &si, &pi)) {
+                        CloseHandle(pi.hProcess);
+                        CloseHandle(pi.hThread);
+                        ExitProcess(0);
+                    }
+                }
+
+                ctx->releaseInfo.errorMessage = L"Failed to replace and restart Zero.exe.";
+                ctx->state = UpdateState::Error;
+                LayoutControls(ctx);
+                InvalidateRect(hWnd, nullptr, FALSE);
             } else {
                 {
                     std::lock_guard<std::mutex> lk(ctx->mtx);
@@ -1266,7 +1280,7 @@ void Updater::CheckForUpdates(HWND hWndParent, bool silentIfLatest) {
 
     UINT screenDpi = GetDlgDpi(hWndParent);
     int dlgWidth = ScaleDpi(520, screenDpi);
-    int dlgHeight = ScaleDpi(290, screenDpi);
+    int dlgHeight = ScaleDpi(325, screenDpi);
 
     RECT rcParent;
     GetWindowRect(hWndParent, &rcParent);
@@ -1308,4 +1322,19 @@ void Updater::CheckForUpdates(HWND hWndParent, bool silentIfLatest) {
     SetActiveWindow(hWndParent);
     UnregisterClassW(CLASS_NAME, GetModuleHandle(nullptr));
     if (hBgBrush) DeleteObject(hBgBrush);
+}
+
+void Updater::CleanupOldExecutable() {
+    wchar_t szExePath[MAX_PATH] = { 0 };
+    if (!GetModuleFileNameW(NULL, szExePath, MAX_PATH)) return;
+
+    PathRemoveFileSpecW(szExePath);
+    PathAppendW(szExePath, L"Zero.old.exe");
+
+    if (GetFileAttributesW(szExePath) == INVALID_FILE_ATTRIBUTES) return;
+
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        if (DeleteFileW(szExePath)) break;
+        Sleep(100);
+    }
 }
