@@ -20,9 +20,10 @@ namespace ZeroCore {
             std::vector<LeftoverItem> leftovers;
             if (app.displayName.empty()) return leftovers;
 
-            std::string appNameStr(app.displayName.begin(), app.displayName.end());
+            std::string appNameStr = WstringToUtf8(app.displayName);
             std::string lowerName = appNameStr;
-            std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(), ::tolower);
+            std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
             const char* home = getenv("HOME");
             if (!home) {
@@ -45,13 +46,14 @@ namespace ZeroCore {
                     for (const auto& entry : fs::directory_iterator(base)) {
                         std::string fn = entry.path().filename().string();
                         std::string lowerFn = fn;
-                        std::transform(lowerFn.begin(), lowerFn.end(), lowerFn.begin(), ::tolower);
+                        std::transform(lowerFn.begin(), lowerFn.end(), lowerFn.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
                         if (lowerFn == lowerName || lowerFn.find(lowerName) != std::string::npos) {
                             LeftoverItem item;
                             item.type = entry.is_directory() ? LeftoverType::Folder : LeftoverType::File;
                             std::string p = entry.path().string();
-                            item.path = std::wstring(p.begin(), p.end());
+                            item.path = Utf8ToWstring(p);
                             item.detail = entry.is_directory() ? L"Leftover Configuration / Data Directory" : L"Leftover Configuration File";
                             item.selected = true;
 
@@ -75,7 +77,7 @@ namespace ZeroCore {
             bool allSuccess = true;
             for (const auto& item : items) {
                 if (!item.selected) continue;
-                std::string path(item.path.begin(), item.path.end());
+                std::string path = WstringToUtf8(item.path);
                 try {
                     if (fs::exists(path)) {
                         fs::remove_all(path);

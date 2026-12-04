@@ -274,33 +274,49 @@ namespace {
 
     void SortProcesses() {
         std::sort(g_displayedProcesses.begin(), g_displayedProcesses.end(), [](const ProcessItem& a, const ProcessItem& b) {
+            auto tieBreak = [&]() {
+                if (a.memoryBytes != b.memoryBytes) {
+                    return a.memoryBytes > b.memoryBytes;
+                }
+                return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+            };
             if (g_processSortColumn == 0) { // Name
                 int cmp = _wcsicmp(a.name.c_str(), b.name.c_str());
-                return g_processSortAscending ? (cmp < 0) : (cmp > 0);
+                if (cmp != 0) return g_processSortAscending ? (cmp < 0) : (cmp > 0);
+                return a.memoryBytes > b.memoryBytes;
             }
             if (g_processSortColumn == 1) { // CPU
-                if (fabs(a.cpuPercent - b.cpuPercent) > 0.01) {
-                    return g_processSortAscending ? (a.cpuPercent < b.cpuPercent) : (a.cpuPercent > b.cpuPercent);
+                long long aCpu = llround(a.cpuPercent * 100.0);
+                long long bCpu = llround(b.cpuPercent * 100.0);
+                if (aCpu != bCpu) {
+                    return g_processSortAscending ? (aCpu < bCpu) : (aCpu > bCpu);
                 }
-                return a.memoryBytes > b.memoryBytes;
+                return tieBreak();
             }
             if (g_processSortColumn == 2) { // Memory
                 if (a.memoryBytes != b.memoryBytes) {
                     return g_processSortAscending ? (a.memoryBytes < b.memoryBytes) : (a.memoryBytes > b.memoryBytes);
                 }
-                return a.cpuPercent > b.cpuPercent;
+                long long aCpu = llround(a.cpuPercent * 100.0);
+                long long bCpu = llround(b.cpuPercent * 100.0);
+                if (aCpu != bCpu) return aCpu > bCpu;
+                return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
             }
             if (g_processSortColumn == 3) { // Disk
-                if (fabs(a.diskBytesPerSec - b.diskBytesPerSec) > 1.0) {
-                    return g_processSortAscending ? (a.diskBytesPerSec < b.diskBytesPerSec) : (a.diskBytesPerSec > b.diskBytesPerSec);
+                long long aDisk = llround(a.diskBytesPerSec);
+                long long bDisk = llround(b.diskBytesPerSec);
+                if (aDisk != bDisk) {
+                    return g_processSortAscending ? (aDisk < bDisk) : (aDisk > bDisk);
                 }
-                return a.memoryBytes > b.memoryBytes;
+                return tieBreak();
             }
             if (g_processSortColumn == 4) { // Network
-                if (fabs(a.netBytesPerSec - b.netBytesPerSec) > 1.0) {
-                    return g_processSortAscending ? (a.netBytesPerSec < b.netBytesPerSec) : (a.netBytesPerSec > b.netBytesPerSec);
+                long long aNet = llround(a.netBytesPerSec);
+                long long bNet = llround(b.netBytesPerSec);
+                if (aNet != bNet) {
+                    return g_processSortAscending ? (aNet < bNet) : (aNet > bNet);
                 }
-                return a.memoryBytes > b.memoryBytes;
+                return tieBreak();
             }
             return false;
         });
@@ -1884,10 +1900,10 @@ namespace {
                 Gdiplus::SolidBrush fillBrush(fillCol);
                 graphics.FillPath(&fillBrush, &path);
 
-                // Border: Coral/Orange if focused, lighter gray if hovered, subtle gray default
+                // Border: Accent Blue if focused, lighter gray if hovered, subtle gray default
                 Gdiplus::Color borderColor;
                 if (g_searchHasFocus) {
-                    borderColor = Gdiplus::Color(255, 224, 86, 46); // Accent #E0562E
+                    borderColor = Gdiplus::Color(255, GetRValue(CLR_BG_SELECTED), GetGValue(CLR_BG_SELECTED), GetBValue(CLR_BG_SELECTED));
                 } else if (g_searchIsHovered) {
                     borderColor = g_isDarkMode ? Gdiplus::Color(255, 80, 80, 80) : Gdiplus::Color(255, 175, 175, 175);
                 } else {
@@ -1902,7 +1918,7 @@ namespace {
                 float iconY = cy + (ch - iconDiam) / 2.0f - (float)ScaleDpi(0.5f, dpi);
 
                 Gdiplus::Color iconColor = g_searchHasFocus
-                    ? Gdiplus::Color(255, 224, 86, 46)
+                    ? Gdiplus::Color(255, GetRValue(CLR_BG_SELECTED), GetGValue(CLR_BG_SELECTED), GetBValue(CLR_BG_SELECTED))
                     : (g_isDarkMode ? Gdiplus::Color(255, 140, 140, 140) : Gdiplus::Color(255, 120, 120, 120));
                 Gdiplus::Pen iconPen(iconColor, (float)ScaleDpi(1.4f, dpi));
                 graphics.DrawEllipse(&iconPen, iconX, iconY, iconDiam, iconDiam);
@@ -2381,8 +2397,21 @@ namespace {
         const int editLeft = iconX + iconDiam + ScaleDpi(6, dpi);
         const int editRight = capsuleX + capsuleWidth - radius - ScaleDpi(14, dpi);
         const int editWidth = (editRight > editLeft) ? (editRight - editLeft) : 50;
-        const int editHeight = ScaleDpi(18, dpi);
-        const int editTop = capsuleY + (capsuleHeight - editHeight) / 2;
+        int editHeight = ScaleDpi(18, dpi);
+        int editTop = capsuleY + (capsuleHeight - editHeight) / 2;
+        if (g_hEditSearch && g_hFontStatus) {
+            HDC hdcEdit = GetDC(g_hEditSearch);
+            if (hdcEdit) {
+                HGDIOBJ oldF = SelectObject(hdcEdit, g_hFontStatus);
+                TEXTMETRICW tm = {};
+                if (GetTextMetricsW(hdcEdit, &tm) && tm.tmHeight > 0) {
+                    editHeight = tm.tmHeight;
+                    editTop = capsuleY + (capsuleHeight - editHeight) / 2 - (tm.tmInternalLeading / 2);
+                }
+                SelectObject(hdcEdit, oldF);
+                ReleaseDC(g_hEditSearch, hdcEdit);
+            }
+        }
 
         if (g_hEditSearch) {
             SetWindowPos(g_hEditSearch, nullptr, editLeft, editTop, editWidth, editHeight, SWP_NOZORDER);
@@ -2448,7 +2477,7 @@ namespace {
 
             // Create SysListView32 with no border, full width
             g_hListView = CreateWindowExW(0, WC_LISTVIEWW, L"",
-                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_VSCROLL | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | WS_VSCROLL | WS_CLIPSIBLINGS,
                 0, 0, 0, 0, hWnd, (HMENU)IDC_APP_LISTVIEW, g_hInstance, nullptr);
 
             ListView_SetExtendedListViewStyle(g_hListView, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -2886,7 +2915,7 @@ namespace {
                 Updater::CheckForUpdates(hWnd);
                 return 0;
             case IDM_HELP_ABOUT:
-                MessageBoxW(hWnd, L"Zero 0.0.2-beta (Portable)\n\nFast, lightweight standalone uninstaller and leftover cleaner.\nNative C++ Win32.",
+                MessageBoxW(hWnd, L"Zero 0.0.3-beta (Portable)\n\nFast, lightweight standalone uninstaller and leftover cleaner.\nNative C++ Win32.",
                             L"About Zero", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
@@ -3067,7 +3096,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     g_hWndMain = CreateWindowExW(
         0,
         MAIN_CLASS,
-        L"Zero 0.0.2-beta",
+        L"Zero 0.0.3-beta",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         posX, posY, initWidth, initHeight,
         nullptr, nullptr, hInstance, nullptr

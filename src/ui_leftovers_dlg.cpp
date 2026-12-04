@@ -207,10 +207,11 @@ namespace {
                 // Draw checkmark tick
                 COLORREF tickCol = isSelected ? CLR_BG_SELECTED : RGB(255, 255, 255);
                 HPEN hTickPen = CreatePen(PS_SOLID, ScaleDpi(2, dpi), tickCol);
-                SelectObject(hdc, hTickPen);
+                HGDIOBJ hOldTickPen = SelectObject(hdc, hTickPen);
                 MoveToEx(hdc, boxX + ScaleDpi(3, dpi), boxY + ScaleDpi(7, dpi), nullptr);
                 LineTo(hdc, boxX + ScaleDpi(6, dpi), boxY + ScaleDpi(11, dpi));
                 LineTo(hdc, boxX + ScaleDpi(12, dpi), boxY + ScaleDpi(4, dpi));
+                SelectObject(hdc, hOldTickPen);
                 DeleteObject(hTickPen);
             }
             SelectObject(hdc, hOldBr);
@@ -456,7 +457,7 @@ namespace {
             // Set Application Logo Icon in titlebar
             HICON hBigIcon = LoadIconW(GetModuleHandle(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
             HICON hSmallIcon = (HICON)LoadImageW(GetModuleHandle(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-                                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+                                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED);
             if (hBigIcon) SendMessage(hWnd, WM_SETICON, ICON_BIG, (LPARAM)hBigIcon);
             if (hSmallIcon) SendMessage(hWnd, WM_SETICON, ICON_SMALL, (LPARAM)hSmallIcon);
 
@@ -683,12 +684,13 @@ bool LeftoversDialog::Show(HWND hWndParent, const InstalledApp& app, std::vector
 
     const wchar_t* CLASS_NAME = L"ZeroLeftoversWndClass";
 
+    HBRUSH hBgBrush = CreateSolidBrush(CLR_BG_EVEN);
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc = LeftoversWndProc;
     wc.hInstance = GetModuleHandle(nullptr);
     wc.lpszClassName = CLASS_NAME;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(CLR_BG_EVEN);
+    wc.hbrBackground = hBgBrush;
 
     RegisterClassExW(&wc);
 
@@ -735,6 +737,7 @@ bool LeftoversDialog::Show(HWND hWndParent, const InstalledApp& app, std::vector
     EnableWindow(hWndParent, TRUE);
     SetActiveWindow(hWndParent);
     UnregisterClassW(CLASS_NAME, GetModuleHandle(nullptr));
+    if (hBgBrush) DeleteObject(hBgBrush);
 
     return ctx.deletedAny;
 }

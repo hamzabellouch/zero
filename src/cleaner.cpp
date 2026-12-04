@@ -269,10 +269,14 @@ uint64_t Cleaner::CalculateFolderSize(const std::wstring& folderPath) {
         if (!fs::exists(folderPath, ec) || !fs::is_directory(folderPath, ec)) {
             return 0;
         }
-        for (const auto& entry : fs::recursive_directory_iterator(folderPath, fs::directory_options::skip_permission_denied, ec)) {
-            if (ec) break;
-            if (entry.is_regular_file(ec)) {
-                totalSize += entry.file_size(ec);
+        for (fs::recursive_directory_iterator it(folderPath, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            std::error_code entryEc;
+            if (it->is_regular_file(entryEc)) {
+                uint64_t sz = it->file_size(entryEc);
+                if (!entryEc) {
+                    totalSize += sz;
+                }
             }
         }
     } catch (...) {}
@@ -346,86 +350,93 @@ void Cleaner::ScanFileSystem(const std::vector<std::wstring>& keywords,
         folderIndex++;
         int pct = 10 + (folderIndex * 40 / (totalBase > 0 ? totalBase : 1));
 
-        std::error_code ec;
-        if (!fs::exists(base, ec) || !fs::is_directory(base, ec)) {
-            continue;
-        }
-
-        for (const auto& entry : fs::directory_iterator(base, fs::directory_options::skip_permission_denied, ec)) {
-            if (cancelToken && cancelToken->load()) return;
-            if (ec) break;
-            if (!entry.is_directory(ec)) continue;
-
-            std::wstring folderName = entry.path().filename().wstring();
-            std::wstring lowerFolderName = ToLower(folderName);
-
-            // Never delete protected system folders
-            bool isProtected = false;
-            for (const auto& p : G_PROTECTED_NAMES) {
-                if (lowerFolderName == p) { isProtected = true; break; }
-            }
-            if (isProtected) continue;
-
-            // Sibling App Protection: If folder belongs to a sibling application (e.g. Adobe Express vs Adobe), skip it!
-            if (ContainsSiblingExclusion(folderName, siblingExclusions)) {
+        try {
+            std::error_code ec;
+            if (!fs::exists(base, ec) || !fs::is_directory(base, ec)) {
                 continue;
             }
 
-            if (onProgress) {
-                onProgress(L"Scanning File System...", entry.path().wstring(), pct);
-            }
+            for (fs::directory_iterator it(base, fs::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                if (cancelToken && cancelToken->load()) return;
+                const auto& entry = *it;
+                std::error_code entryEc;
+                if (!entry.is_directory(entryEc)) continue;
 
-            // Check if Level 1 folder is a shared vendor root (e.g. Adobe, Google)
-            bool isSharedVendor = false;
-            for (const auto& vendor : G_SHARED_VENDOR_ROOTS) {
-                if (lowerFolderName == vendor) {
-                    isSharedVendor = true;
-                    break;
+                std::wstring folderName = entry.path().filename().wstring();
+                std::wstring lowerFolderName = ToLower(folderName);
+
+                // Never delete protected system folders
+                bool isProtected = false;
+                for (const auto& p : G_PROTECTED_NAMES) {
+                    if (lowerFolderName == p) { isProtected = true; break; }
                 }
-            }
+                if (isProtected) continue;
 
-            if (!isSharedVendor && MatchFolderName(folderName, keywords)) {
-                std::wstring fullPath = entry.path().wstring();
-                if (IsSafeToScanOrDelete(fullPath) && addedPaths.find(ToLower(fullPath)) == addedPaths.end()) {
-                    LeftoverItem item;
-                    item.type = LeftoverType::Folder;
-                    item.displayType = L"Application Data";
-                    item.fullPath = fullPath;
-                    item.sizeBytes = CalculateFolderSize(fullPath);
-                    item.selected = true;
-                    results.push_back(item);
-                    addedPaths.insert(ToLower(fullPath));
+                // Sibling App Protection: If folder belongs to a sibling application (e.g. Adobe Express vs Adobe), skip it!
+                if (ContainsSiblingExclusion(folderName, siblingExclusions)) {
+                    continue;
                 }
-            } else {
-                // If it's a vendor folder or non-matching parent, inspect Level 2 subfolders
-                std::error_code subEc;
-                for (const auto& subEntry : fs::directory_iterator(entry.path(), fs::directory_options::skip_permission_denied, subEc)) {
-                    if (subEc) break;
-                    if (!subEntry.is_directory(subEc)) continue;
 
-                    std::wstring subName = subEntry.path().filename().wstring();
+                if (onProgress) {
+                    onProgress(L"Scanning File System...", entry.path().wstring(), pct);
+                }
 
-                    // Sibling App Protection at Level 2
-                    if (ContainsSiblingExclusion(subName, siblingExclusions)) {
-                        continue;
+                // Check if Level 1 folder is a shared vendor root (e.g. Adobe, Google)
+                bool isSharedVendor = false;
+                for (const auto& vendor : G_SHARED_VENDOR_ROOTS) {
+                    if (lowerFolderName == vendor) {
+                        isSharedVendor = true;
+                        break;
                     }
+                }
 
-                    if (MatchFolderName(subName, keywords)) {
-                        std::wstring subPath = subEntry.path().wstring();
-                        if (IsSafeToScanOrDelete(subPath) && addedPaths.find(ToLower(subPath)) == addedPaths.end()) {
-                            LeftoverItem item;
-                            item.type = LeftoverType::Folder;
-                            item.displayType = L"Program Subfolder";
-                            item.fullPath = subPath;
-                            item.sizeBytes = CalculateFolderSize(subPath);
-                            item.selected = true;
-                            results.push_back(item);
-                            addedPaths.insert(ToLower(subPath));
+                if (!isSharedVendor && MatchFolderName(folderName, keywords)) {
+                    std::wstring fullPath = entry.path().wstring();
+                    if (IsSafeToScanOrDelete(fullPath) && addedPaths.find(ToLower(fullPath)) == addedPaths.end()) {
+                        LeftoverItem item;
+                        item.type = LeftoverType::Folder;
+                        item.displayType = L"Application Data";
+                        item.fullPath = fullPath;
+                        item.sizeBytes = CalculateFolderSize(fullPath);
+                        item.selected = true;
+                        results.push_back(item);
+                        addedPaths.insert(ToLower(fullPath));
+                    }
+                } else {
+                    // If it's a vendor folder or non-matching parent, inspect Level 2 subfolders
+                    std::error_code subEc;
+                    for (fs::directory_iterator subIt(entry.path(), fs::directory_options::skip_permission_denied, subEc), subEnd;
+                         !subEc && subIt != subEnd; subIt.increment(subEc)) {
+                        if (cancelToken && cancelToken->load()) return;
+                        const auto& subEntry = *subIt;
+                        std::error_code subEntryEc;
+                        if (!subEntry.is_directory(subEntryEc)) continue;
+
+                        std::wstring subName = subEntry.path().filename().wstring();
+
+                        // Sibling App Protection at Level 2
+                        if (ContainsSiblingExclusion(subName, siblingExclusions)) {
+                            continue;
+                        }
+
+                        if (MatchFolderName(subName, keywords)) {
+                            std::wstring subPath = subEntry.path().wstring();
+                            if (IsSafeToScanOrDelete(subPath) && addedPaths.find(ToLower(subPath)) == addedPaths.end()) {
+                                LeftoverItem item;
+                                item.type = LeftoverType::Folder;
+                                item.displayType = L"Program Subfolder";
+                                item.fullPath = subPath;
+                                item.sizeBytes = CalculateFolderSize(subPath);
+                                item.selected = true;
+                                results.push_back(item);
+                                addedPaths.insert(ToLower(subPath));
+                            }
                         }
                     }
                 }
             }
-        }
+        } catch (...) {}
     }
 }
 
@@ -774,11 +785,51 @@ namespace {
         size_t under = pkgFolder.find(L'_');
         std::wstring pkgName = (under != std::wstring::npos) ? pkgFolder.substr(0, under) : pkgFolder;
 
-        // 2. Run PowerShell AppX package and provisioned package removal
-        std::wstring psCmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \""
-            L"Get-AppxPackage -AllUsers '*" + pkgName + L"*' | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue; "
-            L"Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -like '*" + pkgName + L"*' -or $_.PackageName -like '*" + pkgName + L"*' } | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue"
-            L"\"";
+        // 2. Run PowerShell AppX package and provisioned package removal (exact match + Base64 encoded)
+        auto escapePsSingleQuoted = [](const std::wstring& s) {
+            std::wstring out;
+            out.reserve(s.size());
+            for (wchar_t ch : s) {
+                if (ch == L'\'') out += L"''";
+                else out += ch;
+            }
+            return out;
+        };
+        auto encodePsBase64 = [](const std::wstring& script) {
+            static constexpr wchar_t kB64[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::vector<uint8_t> bytes;
+            bytes.reserve(script.size() * 2);
+            for (wchar_t ch : script) {
+                uint16_t u = static_cast<uint16_t>(ch);
+                bytes.push_back(static_cast<uint8_t>(u & 0xFF));
+                bytes.push_back(static_cast<uint8_t>((u >> 8) & 0xFF));
+            }
+            std::wstring out;
+            out.reserve(((bytes.size() + 2) / 3) * 4);
+            for (size_t i = 0; i < bytes.size(); i += 3) {
+                uint32_t b0 = bytes[i];
+                uint32_t b1 = (i + 1 < bytes.size()) ? bytes[i + 1] : 0;
+                uint32_t b2 = (i + 2 < bytes.size()) ? bytes[i + 2] : 0;
+                uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push_back(kB64[(triple >> 18) & 0x3F]);
+                out.push_back(kB64[(triple >> 12) & 0x3F]);
+                out.push_back((i + 1 < bytes.size()) ? kB64[(triple >> 6) & 0x3F] : L'=');
+                out.push_back((i + 2 < bytes.size()) ? kB64[triple & 0x3F] : L'=');
+            }
+            return out;
+        };
+
+        std::wstring escPkgFolder = escapePsSingleQuoted(pkgFolder);
+        std::wstring escPkgName = escapePsSingleQuoted(pkgName);
+        std::wstring psScript =
+            L"Get-AppxPackage -AllUsers | Where-Object { $_.PackageFullName -eq '" + escPkgFolder +
+            L"' -or $_.Name -eq '" + escPkgName +
+            L"' } | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue; "
+            L"Get-AppxProvisionedPackage -Online | Where-Object { $_.PackageName -eq '" + escPkgFolder +
+            L"' -or $_.DisplayName -eq '" + escPkgName +
+            L"' } | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue";
+
+        std::wstring psCmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encodePsBase64(psScript);
         RunCommandHidden(psCmd, 35000);
 
         // 3. If folder still exists on disk, take ownership and remove it

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <unistd.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <pwd.h>
 
 namespace fs = std::filesystem;
@@ -36,9 +37,12 @@ namespace ZeroCore {
             }
 
             for (const auto& dir : searchDirs) {
-                if (!fs::exists(dir)) continue;
+                std::error_code ec;
+                if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) continue;
 
-                for (const auto& entry : fs::directory_iterator(dir)) {
+                for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+                     !ec && it != end; it.increment(ec)) {
+                    const auto& entry = *it;
                     if (entry.path().extension() == ".desktop") {
                         AppInfo info;
                         if (ParseDesktopFile(entry.path().string(), info)) {
@@ -74,17 +78,20 @@ namespace ZeroCore {
                     char line[512];
                     while (fgets(line, sizeof(line), fp)) {
                         std::string s(line);
+                        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
                         std::stringstream ss(s);
                         std::string id, name, ver;
-                        if (ss >> id >> name) {
-                            ss >> ver;
-                            AppInfo info;
-                            info.id = id;
-                            info.displayName = Utf8ToWstring(name);
-                            info.version = Utf8ToWstring(ver);
-                            info.publisher = L"Flatpak";
-                            info.type = AppType::Sandboxed;
-                            packages.push_back(info);
+                        if (std::getline(ss, id, '\t') && std::getline(ss, name, '\t')) {
+                            std::getline(ss, ver, '\t');
+                            if (!id.empty() && !name.empty()) {
+                                AppInfo info;
+                                info.id = id;
+                                info.displayName = Utf8ToWstring(name);
+                                info.version = Utf8ToWstring(ver);
+                                info.publisher = L"Flatpak";
+                                info.type = AppType::Sandboxed;
+                                packages.push_back(info);
+                            }
                         }
                     }
                     pclose(fp);
@@ -121,31 +128,46 @@ namespace ZeroCore {
         }
 
         bool LaunchUninstall(const AppInfo& app, std::string& errorMsg) override {
+            if (app.id.empty() || app.id[0] == '-') {
+                errorMsg = "Invalid package identifier.";
+                return false;
+            }
+
+            auto runArgs = [](const std::vector<std::string>& args) -> bool {
+                pid_t pid = fork();
+                if (pid < 0) return false;
+                if (pid == 0) {
+                    std::vector<char*> argv;
+                    argv.reserve(args.size() + 1);
+                    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+                    argv.push_back(nullptr);
+                    execvp(argv[0], argv.data());
+                    _exit(127);
+                }
+                int status = 0;
+                if (waitpid(pid, &status, 0) < 0) return false;
+                return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            };
+
             if (app.type == AppType::Sandboxed) {
                 if (app.publisher == L"Flatpak") {
-                    std::string cmd = "flatpak uninstall -y " + app.id;
-                    int res = system(cmd.c_str());
-                    return (res == 0);
+                    return runArgs({"flatpak", "uninstall", "-y", app.id});
                 }
                 if (app.publisher == L"Snap") {
-                    std::string cmd = "pkexec snap remove " + app.id;
-                    int res = system(cmd.c_str());
-                    return (res == 0);
+                    return runArgs({"pkexec", "snap", "remove", app.id});
                 }
             }
 
             // Fallback for native package manager
-            if (fs::exists("/usr/bin/apt-get")) {
-                std::string cmd = "pkexec apt-get remove -y " + app.id;
-                return (system(cmd.c_str()) == 0);
+            std::error_code ec;
+            if (fs::exists("/usr/bin/apt-get", ec)) {
+                return runArgs({"pkexec", "apt-get", "remove", "-y", app.id});
             }
-            if (fs::exists("/usr/bin/dnf")) {
-                std::string cmd = "pkexec dnf remove -y " + app.id;
-                return (system(cmd.c_str()) == 0);
+            if (fs::exists("/usr/bin/dnf", ec)) {
+                return runArgs({"pkexec", "dnf", "remove", "-y", app.id});
             }
-            if (fs::exists("/usr/bin/pacman")) {
-                std::string cmd = "pkexec pacman -R --noconfirm " + app.id;
-                return (system(cmd.c_str()) == 0);
+            if (fs::exists("/usr/bin/pacman", ec)) {
+                return runArgs({"pkexec", "pacman", "-R", "--noconfirm", app.id});
             }
 
             errorMsg = "No suitable uninstaller found for package.";

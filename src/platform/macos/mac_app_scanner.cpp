@@ -8,6 +8,7 @@
 #include <string>
 #include <cstdlib>
 #include <unistd.h>
+#include <sys/wait.h>
 #include <pwd.h>
 
 namespace fs = std::filesystem;
@@ -80,17 +81,40 @@ namespace ZeroCore {
         }
 
         bool LaunchUninstall(const AppInfo& app, std::string& errorMsg) override {
-            std::string appPath(app.installLocation.begin(), app.installLocation.end());
+            auto runArgs = [](const std::vector<std::string>& args) -> bool {
+                pid_t pid = fork();
+                if (pid < 0) return false;
+                if (pid == 0) {
+                    std::vector<char*> argv;
+                    argv.reserve(args.size() + 1);
+                    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+                    argv.push_back(nullptr);
+                    execvp(argv[0], argv.data());
+                    _exit(127);
+                }
+                int status = 0;
+                if (waitpid(pid, &status, 0) < 0) return false;
+                return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            };
+
+            std::string appPath = WstringToUtf8(app.installLocation);
             if (app.type == AppType::SystemPackage && app.publisher == L"Homebrew Cask") {
-                std::string cmd = "brew uninstall --cask " + app.id;
-                return (system(cmd.c_str()) == 0);
+                if (app.id.empty() || app.id[0] == '-') {
+                    errorMsg = "Invalid Homebrew Cask identifier.";
+                    return false;
+                }
+                return runArgs({"brew", "uninstall", "--cask", app.id});
             }
 
-            // Move to Trash using AppleScript (macOS Standard)
-            if (!appPath.empty() && fs::exists(appPath)) {
-                std::string script = "osascript -e 'tell application \"Finder\" to delete POSIX file \"" + appPath + "\"'";
-                int res = system(script.c_str());
-                if (res != 0) {
+            // Move to Trash using AppleScript with positional argv (no shell/script interpolation)
+            std::error_code ec;
+            if (!appPath.empty() && fs::exists(appPath, ec)) {
+                bool trashed = runArgs({
+                    "osascript", "-e",
+                    "on run argv\ntell application \"Finder\" to delete POSIX file (item 1 of argv)\nend run",
+                    appPath
+                });
+                if (!trashed) {
                     // Fallback to direct removal
                     try {
                         fs::remove_all(appPath);

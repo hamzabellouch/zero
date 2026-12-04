@@ -28,7 +28,7 @@ BEGIN
             VALUE "LegalCopyright", "Copyright (C) 2026 Zero Project. All rights reserved.\0"
             VALUE "OriginalFilename", "Zero.exe\0"
             VALUE "ProductName", "Zero\0"
-            VALUE "ProductVersion", "0.0.2-beta\0"
+            VALUE "ProductVersion", "0.0.3-beta\0"
         END
     END
     BLOCK "VarFileInfo"

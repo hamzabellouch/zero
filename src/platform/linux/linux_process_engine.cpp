@@ -46,10 +46,14 @@ namespace ZeroCore {
             std::vector<RawProc> rawList;
             std::unordered_map<uint32_t, PrevData> newPrev;
 
-            for (const auto& entry : fs::directory_iterator("/proc")) {
-                if (!entry.is_directory()) continue;
+            std::error_code procEc;
+            for (fs::directory_iterator it("/proc", fs::directory_options::skip_permission_denied, procEc), end;
+                 !procEc && it != end; it.increment(procEc)) {
+                const auto& entry = *it;
+                std::error_code entryEc;
+                if (!entry.is_directory(entryEc)) continue;
                 std::string stem = entry.path().filename().string();
-                if (!std::all_of(stem.begin(), stem.end(), ::isdigit)) continue;
+                if (!std::all_of(stem.begin(), stem.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) continue;
 
                 uint32_t pid = static_cast<uint32_t>(std::stoul(stem));
                 std::string procPath = "/proc/" + stem;
@@ -113,11 +117,13 @@ namespace ZeroCore {
                 uint64_t diskTotalBytes = 0;
                 std::ifstream ioFile(procPath + "/io");
                 while (std::getline(ioFile, line)) {
-                    if (line.rfind("read_bytes:", 0) == 0) {
-                        diskTotalBytes += std::stoull(line.substr(11));
-                    } else if (line.rfind("write_bytes:", 0) == 0) {
-                        diskTotalBytes += std::stoull(line.substr(12));
-                    }
+                    try {
+                        if (line.rfind("read_bytes:", 0) == 0) {
+                            diskTotalBytes += std::stoull(line.substr(11));
+                        } else if (line.rfind("write_bytes:", 0) == 0) {
+                            diskTotalBytes += std::stoull(line.substr(12));
+                        }
+                    } catch (...) {}
                 }
 
                 PrevData pd;

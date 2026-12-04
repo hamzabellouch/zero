@@ -7,6 +7,7 @@
 #include "../../app_manager.h"
 #include "../../process_manager.h"
 #include "../../cleaner.h"
+#include <unordered_map>
 
 namespace ZeroCore {
 
@@ -17,15 +18,19 @@ namespace ZeroCore {
             auto winApps = AppManager::EnumerateDesktopApps();
             for (const auto& w : winApps) {
                 AppInfo a;
+                a.id = "desk:" + WstringToUtf8(w.fullRegistryPath.empty() ? w.displayName : w.fullRegistryPath);
                 a.displayName = w.displayName;
+                a.version = w.displayVersion;
                 a.publisher = w.publisher;
                 a.installDate = w.installDate;
+                a.installDateSortKey = w.installDateSortKey;
                 a.installLocation = w.installLocation;
                 a.estimatedSizeBytes = w.estimatedSizeBytes;
                 a.sizeFormatted = w.sizeFormatted;
                 a.uninstallString = w.uninstallString;
                 a.show32BitTag = w.show32BitTag;
                 a.type = AppType::Desktop;
+                m_appCache[a.id] = w;
                 result.push_back(a);
             }
             return result;
@@ -36,14 +41,18 @@ namespace ZeroCore {
             auto winApps = AppManager::EnumerateStoreApps();
             for (const auto& w : winApps) {
                 AppInfo a;
+                a.id = "store:" + WstringToUtf8(w.packageFullName.empty() ? w.displayName : w.packageFullName);
                 a.displayName = w.displayName;
+                a.version = w.displayVersion;
                 a.publisher = w.publisher;
                 a.installDate = w.installDate;
+                a.installDateSortKey = w.installDateSortKey;
                 a.installLocation = w.installLocation;
                 a.estimatedSizeBytes = w.estimatedSizeBytes;
                 a.sizeFormatted = w.sizeFormatted;
                 a.isStoreApp = true;
                 a.type = AppType::SystemPackage;
+                m_appCache[a.id] = w;
                 result.push_back(a);
             }
             return result;
@@ -51,9 +60,14 @@ namespace ZeroCore {
 
         bool LaunchUninstall(const AppInfo& app, std::string& errorMsg) override {
             InstalledApp winApp;
-            winApp.displayName = app.displayName;
-            winApp.uninstallString = app.uninstallString;
-            winApp.isWindowsStoreApp = app.isStoreApp;
+            auto it = m_appCache.find(app.id);
+            if (it != m_appCache.end()) {
+                winApp = it->second;
+            } else {
+                winApp.displayName = app.displayName;
+                winApp.uninstallString = app.uninstallString;
+                winApp.isWindowsStoreApp = app.isStoreApp;
+            }
             std::wstring err;
             bool ok = false;
             if (app.isStoreApp) {
@@ -64,22 +78,30 @@ namespace ZeroCore {
                 if (hP) CloseHandle(hP);
             }
             if (!ok) {
-                errorMsg = std::string(err.begin(), err.end());
+                errorMsg = WstringToUtf8(err);
             }
             return ok;
         }
 
         bool ForceRemove(const AppInfo& app, std::string& errorMsg) override {
             InstalledApp winApp;
-            winApp.displayName = app.displayName;
-            winApp.uninstallString = app.uninstallString;
+            auto it = m_appCache.find(app.id);
+            if (it != m_appCache.end()) {
+                winApp = it->second;
+            } else {
+                winApp.displayName = app.displayName;
+                winApp.uninstallString = app.uninstallString;
+            }
             std::wstring err;
             bool ok = AppManager::ForceRemoveRegistryEntry(winApp, err);
             if (!ok) {
-                errorMsg = std::string(err.begin(), err.end());
+                errorMsg = WstringToUtf8(err);
             }
             return ok;
         }
+
+    private:
+        std::unordered_map<std::string, InstalledApp> m_appCache;
     };
 
     class WinProcessEngine : public IProcessEngine {
@@ -141,15 +163,15 @@ namespace ZeroCore {
             InstalledApp winApp;
             winApp.displayName = app.displayName;
             winApp.installLocation = app.installLocation;
-            auto winLeftovers = Cleaner::ScanLeftovers(winApp);
-            for (const auto& w : winLeftovers) {
+            m_lastScanned = Cleaner::ScanLeftovers(winApp);
+            for (const auto& w : m_lastScanned) {
                 LeftoverItem li;
-                li.path = w.path;
-                li.detail = w.detail;
+                li.path = w.fullPath;
+                li.detail = w.displayType;
                 li.sizeBytes = w.sizeBytes;
                 li.selected = w.selected;
-                if (w.type == LeftoverType::File) li.type = ZeroCore::LeftoverType::File;
-                else if (w.type == LeftoverType::Folder) li.type = ZeroCore::LeftoverType::Folder;
+                if (w.type == ::LeftoverType::File) li.type = ZeroCore::LeftoverType::File;
+                else if (w.type == ::LeftoverType::Folder) li.type = ZeroCore::LeftoverType::Folder;
                 else li.type = ZeroCore::LeftoverType::RegistryKey;
                 result.push_back(li);
             }
@@ -158,20 +180,39 @@ namespace ZeroCore {
 
         bool CleanItems(const std::vector<LeftoverItem>& items, std::string& errorMsg) override {
             std::vector<::LeftoverItem> winItems;
+            winItems.reserve(items.size());
             for (const auto& i : items) {
                 ::LeftoverItem wi;
-                wi.path = i.path;
-                wi.detail = i.detail;
-                wi.sizeBytes = i.sizeBytes;
-                wi.selected = i.selected;
-                if (i.type == ZeroCore::LeftoverType::File) wi.type = LeftoverType::File;
-                else if (i.type == ZeroCore::LeftoverType::Folder) wi.type = LeftoverType::Folder;
-                else wi.type = LeftoverType::RegistryKey;
+                bool matched = false;
+                for (const auto& cached : m_lastScanned) {
+                    if (cached.fullPath == i.path) {
+                        wi = cached;
+                        wi.selected = i.selected;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    wi.fullPath = i.path;
+                    wi.displayType = i.detail;
+                    wi.sizeBytes = i.sizeBytes;
+                    wi.selected = i.selected;
+                    if (i.type == ZeroCore::LeftoverType::File) wi.type = ::LeftoverType::File;
+                    else if (i.type == ZeroCore::LeftoverType::Folder) wi.type = ::LeftoverType::Folder;
+                    else wi.type = ::LeftoverType::RegistryKey;
+                }
                 winItems.push_back(wi);
             }
-            int deleted = 0;
-            return Cleaner::DeleteLeftovers(winItems, deleted);
+            std::vector<std::wstring> errors;
+            bool ok = Cleaner::DeleteSelectedItems(winItems, errors);
+            if (!ok && !errors.empty()) {
+                errorMsg = WstringToUtf8(errors.front());
+            }
+            return ok;
         }
+
+    private:
+        std::vector<::LeftoverItem> m_lastScanned;
     };
 
     std::unique_ptr<IAppScanner> IAppScanner::CreatePlatformScanner() {

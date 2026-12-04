@@ -11,6 +11,7 @@
 #include <shlwapi.h>
 #include <thread>
 #include <atomic>
+#include <mutex>
 #include <sstream>
 #include <vector>
 #include <algorithm>
@@ -22,7 +23,7 @@
 #pragma comment(lib, "shlwapi.lib")
 
 namespace {
-    const wchar_t* CURRENT_VERSION_STR = L"0.0.2-beta";
+    const wchar_t* CURRENT_VERSION_STR = L"0.0.3-beta";
     const wchar_t* GITHUB_REPO_URL      = L"https://github.com/hamzabellouch/zero";
     const wchar_t* GITHUB_RELEASES_URL  = L"https://github.com/hamzabellouch/zero/releases";
     const wchar_t* GITHUB_API_URL       = L"https://api.github.com/repos/hamzabellouch/zero/releases/latest";
@@ -318,10 +319,12 @@ namespace {
         std::atomic<bool> cancelToken{false};
         std::atomic<bool> isDialogActive{true};
 
-        int downloadPercent = 0;
-        size_t downloadedBytes = 0;
-        size_t totalBytes = 0;
+        std::atomic<int> downloadPercent{0};
+        std::atomic<size_t> downloadedBytes{0};
+        std::atomic<size_t> totalBytes{0};
         std::wstring downloadStatus;
+        std::mutex mtx;
+        std::wstring downloadError;
 
         std::thread checkThread;
         std::thread downloadThread;
@@ -483,7 +486,7 @@ namespace {
     }
 
     void CheckThreadProc(UpdateContext* ctx) {
-        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.2", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.3", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
         if (!hInternet) {
             ctx->releaseInfo.checkSucceeded = false;
             ctx->releaseInfo.errorMessage = L"Failed to initialize network interface.";
@@ -499,7 +502,7 @@ namespace {
         HINTERNET hUrl = InternetOpenUrlW(
             hInternet,
             GITHUB_API_URL,
-            L"User-Agent: Zero-Updater/0.0.2\r\nAccept: application/vnd.github.v3+json\r\n",
+            L"User-Agent: Zero-Updater/0.0.3\r\nAccept: application/vnd.github.v3+json\r\n",
             -1,
             flags,
             0
@@ -622,20 +625,29 @@ namespace {
         DeleteFileW(tmpFile.c_str());
         DeleteFileW(newExePath.c_str());
 
-        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.2", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.3", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
         if (!hInternet) {
-            ctx->state = UpdateState::Error;
-            ctx->releaseInfo.errorMessage = L"Failed to initiate download session.";
+            {
+                std::lock_guard<std::mutex> lk(ctx->mtx);
+                ctx->downloadError = L"Failed to initiate download session.";
+            }
             PostMessageW(ctx->hWnd, WM_APP_DOWNLOAD_FINISHED, FALSE, 0);
             return;
         }
 
-        std::wstring currentUrl = ctx->releaseInfo.downloadUrl;
+        std::wstring downloadUrl;
+        std::wstring assetName;
+        {
+            std::lock_guard<std::mutex> lk(ctx->mtx);
+            downloadUrl = ctx->releaseInfo.downloadUrl;
+            assetName = ctx->releaseInfo.assetName;
+        }
+        std::wstring currentUrl = downloadUrl;
         HINTERNET hUrl = NULL;
 
         for (int redirectCount = 0; redirectCount < 5; ++redirectCount) {
             hUrl = InternetOpenUrlW(hInternet, currentUrl.c_str(),
-                                    L"User-Agent: Zero-Updater/0.0.2\r\n", -1,
+                                    L"User-Agent: Zero-Updater/0.0.3\r\n", -1,
                                     INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0);
             if (!hUrl) break;
 
@@ -658,8 +670,10 @@ namespace {
 
         if (!hUrl) {
             InternetCloseHandle(hInternet);
-            ctx->state = UpdateState::Error;
-            ctx->releaseInfo.errorMessage = L"Failed to open download stream from GitHub.";
+            {
+                std::lock_guard<std::mutex> lk(ctx->mtx);
+                ctx->downloadError = L"Failed to open download stream from GitHub.";
+            }
             PostMessageW(ctx->hWnd, WM_APP_DOWNLOAD_FINISHED, FALSE, 0);
             return;
         }
@@ -667,14 +681,16 @@ namespace {
         DWORD totalSize = 0;
         DWORD querySize = sizeof(totalSize);
         HttpQueryInfoW(hUrl, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &totalSize, &querySize, NULL);
-        ctx->totalBytes = totalSize;
+        ctx->totalBytes.store(totalSize);
 
         HANDLE hFile = CreateFileW(tmpFile.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hFile == INVALID_HANDLE_VALUE) {
             InternetCloseHandle(hUrl);
             InternetCloseHandle(hInternet);
-            ctx->state = UpdateState::Error;
-            ctx->releaseInfo.errorMessage = L"Failed to create temporary file for update.";
+            {
+                std::lock_guard<std::mutex> lk(ctx->mtx);
+                ctx->downloadError = L"Failed to create temporary file for update.";
+            }
             PostMessageW(ctx->hWnd, WM_APP_DOWNLOAD_FINISHED, FALSE, 0);
             return;
         }
@@ -693,12 +709,23 @@ namespace {
             }
 
             DWORD written = 0;
-            WriteFile(hFile, buffer, bytesRead, &written, NULL);
-            totalDownloaded += bytesRead;
-            ctx->downloadedBytes = totalDownloaded;
+            if (!WriteFile(hFile, buffer, bytesRead, &written, NULL) || written != bytesRead) {
+                CloseHandle(hFile);
+                DeleteFileW(tmpFile.c_str());
+                InternetCloseHandle(hUrl);
+                InternetCloseHandle(hInternet);
+                {
+                    std::lock_guard<std::mutex> lk(ctx->mtx);
+                    ctx->downloadError = L"Failed to write update data to disk.";
+                }
+                PostMessageW(ctx->hWnd, WM_APP_DOWNLOAD_FINISHED, FALSE, 0);
+                return;
+            }
+            totalDownloaded += written;
+            ctx->downloadedBytes.store(totalDownloaded);
 
             int pct = (totalSize > 0) ? (int)((totalDownloaded * 100ULL) / totalSize) : 0;
-            ctx->downloadPercent = pct;
+            ctx->downloadPercent.store(pct);
 
             PostMessageW(ctx->hWnd, WM_APP_DOWNLOAD_PROGRESS, (WPARAM)pct, 0);
         }
@@ -713,7 +740,7 @@ namespace {
         }
 
         // Handle Zip vs Direct Exe
-        bool isZip = EndsWithIgnoreCase(ctx->releaseInfo.assetName, L".zip");
+        bool isZip = EndsWithIgnoreCase(assetName, L".zip");
         if (isZip) {
             std::wstring stagingDir = std::wstring(dirPath) + L"\\Zero_staging";
             CreateDirectoryW(stagingDir.c_str(), NULL);
@@ -746,8 +773,10 @@ namespace {
         }
 
         if (GetFileAttributesW(newExePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            ctx->state = UpdateState::Error;
-            ctx->releaseInfo.errorMessage = L"Failed to extract new Zero executable.";
+            {
+                std::lock_guard<std::mutex> lk(ctx->mtx);
+                ctx->downloadError = L"Failed to extract new Zero executable.";
+            }
             PostMessageW(ctx->hWnd, WM_APP_DOWNLOAD_FINISHED, FALSE, 0);
             return;
         }
@@ -774,7 +803,7 @@ namespace {
             // Icons
             HICON hBigIcon = LoadIconW(GetModuleHandle(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
             HICON hSmallIcon = (HICON)LoadImageW(GetModuleHandle(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-                                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+                                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED);
             if (hBigIcon) SendMessage(hWnd, WM_SETICON, ICON_BIG, (LPARAM)hBigIcon);
             if (hSmallIcon) SendMessage(hWnd, WM_SETICON, ICON_SMALL, (LPARAM)hSmallIcon);
 
@@ -846,9 +875,17 @@ namespace {
             switch (wmId) {
             case IDC_BTN_ACTION_PRIMARY: {
                 if (ctx->state == UpdateState::UpdateAvailable && !ctx->releaseInfo.downloadUrl.empty()) {
+                    // Join any previously cancelled download thread before starting a new one
+                    if (ctx->downloadThread.joinable()) {
+                        ctx->downloadThread.join();
+                    }
+                    ctx->cancelToken.store(false);
+
                     // Start download
                     ctx->state = UpdateState::Downloading;
-                    ctx->downloadPercent = 0;
+                    ctx->downloadPercent.store(0);
+                    ctx->downloadedBytes.store(0);
+                    ctx->totalBytes.store(0);
                     ctx->downloadStatus = L"Connecting to download server...";
                     LayoutControls(ctx);
                     InvalidateRect(hWnd, nullptr, FALSE);
@@ -907,6 +944,9 @@ namespace {
 
         case WM_APP_DOWNLOAD_FINISHED: {
             BOOL ok = (BOOL)wParam;
+            if (ctx->cancelToken.load()) {
+                return 0;
+            }
             if (ok) {
                 ctx->state = UpdateState::Restarting;
                 LayoutControls(ctx);
@@ -941,6 +981,14 @@ namespace {
                     ExitProcess(0);
                 }
             } else {
+                {
+                    std::lock_guard<std::mutex> lk(ctx->mtx);
+                    if (!ctx->downloadError.empty()) {
+                        ctx->releaseInfo.errorMessage = ctx->downloadError;
+                        ctx->downloadError.clear();
+                    }
+                }
+                ctx->state = UpdateState::Error;
                 LayoutControls(ctx);
                 InvalidateRect(hWnd, nullptr, FALSE);
             }
@@ -1100,7 +1148,7 @@ namespace {
                 g.DrawPath(&barPen, &barBgPath);
 
                 // Bar Fill
-                int pct = ctx->downloadPercent;
+                int pct = ctx->downloadPercent.load();
                 if (pct > 0) {
                     float fillW = (bw * (float)pct) / 100.0f;
                     if (fillW < brad) fillW = brad;
@@ -1117,9 +1165,11 @@ namespace {
 
                 // Progress Label
                 std::wstringstream ss;
-                if (ctx->totalBytes > 0) {
-                    double dlMB = (double)ctx->downloadedBytes / (1024.0 * 1024.0);
-                    double totMB = (double)ctx->totalBytes / (1024.0 * 1024.0);
+                size_t totalB = ctx->totalBytes.load();
+                size_t dlB = ctx->downloadedBytes.load();
+                if (totalB > 0) {
+                    double dlMB = (double)dlB / (1024.0 * 1024.0);
+                    double totMB = (double)totalB / (1024.0 * 1024.0);
                     ss.precision(1);
                     ss << std::fixed << dlMB << L" MB / " << totMB << L" MB (" << pct << L"%)";
                 } else {
@@ -1201,12 +1251,13 @@ const wchar_t* Updater::GetReleasesUrl() {
 void Updater::CheckForUpdates(HWND hWndParent, bool silentIfLatest) {
     const wchar_t* CLASS_NAME = L"ZeroUpdateDlgClass";
 
+    HBRUSH hBgBrush = CreateSolidBrush(CLR_BG);
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc = UpdateWndProc;
     wc.hInstance = GetModuleHandle(nullptr);
     wc.lpszClassName = CLASS_NAME;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(CLR_BG);
+    wc.hbrBackground = hBgBrush;
 
     RegisterClassExW(&wc);
 
@@ -1256,4 +1307,5 @@ void Updater::CheckForUpdates(HWND hWndParent, bool silentIfLatest) {
     EnableWindow(hWndParent, TRUE);
     SetActiveWindow(hWndParent);
     UnregisterClassW(CLASS_NAME, GetModuleHandle(nullptr));
+    if (hBgBrush) DeleteObject(hBgBrush);
 }

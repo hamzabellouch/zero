@@ -47,13 +47,18 @@ uint64_t AppManager::CalculateDirectorySize(const std::wstring& folderPath) {
     uint64_t totalSize = 0;
     std::error_code ec;
     try {
+        std::error_code ec;
         if (!fs::exists(folderPath, ec) || !fs::is_directory(folderPath, ec)) {
             return 0;
         }
-        for (const auto& entry : fs::recursive_directory_iterator(folderPath, fs::directory_options::skip_permission_denied, ec)) {
-            if (ec) break;
-            if (entry.is_regular_file(ec)) {
-                totalSize += entry.file_size(ec);
+        for (fs::recursive_directory_iterator it(folderPath, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            std::error_code entryEc;
+            if (it->is_regular_file(entryEc)) {
+                uint64_t sz = it->file_size(entryEc);
+                if (!entryEc) {
+                    totalSize += sz;
+                }
             }
         }
     } catch (...) {}
@@ -286,7 +291,9 @@ std::vector<InstalledApp> AppManager::EnumerateStoreApps() {
         RegCloseKey(hPkg);
 
         // Ensure it is a user-installed Store App (located in C:\Program Files\WindowsApps)
-        if (rootFolder.empty() || _wcsnicmp(rootFolder.c_str(), L"C:\\Program Files\\WindowsApps", 26) != 0) {
+        static constexpr wchar_t kWindowsAppsPrefix[] = L"C:\\Program Files\\WindowsApps";
+        static constexpr size_t kWindowsAppsPrefixLen = (sizeof(kWindowsAppsPrefix) / sizeof(wchar_t)) - 1;
+        if (rootFolder.empty() || _wcsnicmp(rootFolder.c_str(), kWindowsAppsPrefix, kWindowsAppsPrefixLen) != 0) {
             continue;
         }
 
@@ -520,10 +527,46 @@ bool AppManager::UninstallStoreApp(const InstalledApp& app, std::wstring& errorM
         return false;
     }
 
-    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \""
-                       L"Get-AppxPackage -AllUsers -Package '" + app.packageFullName + L"' | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue; "
-                       L"Get-AppxProvisionedPackage -Online | Where-Object { $_.PackageName -like '*" + app.packageFullName + L"*' -or $_.DisplayName -like '*" + app.displayName + L"*' } | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue"
-                       L"\"";
+    auto escapePsSingleQuoted = [](const std::wstring& s) {
+        std::wstring out;
+        out.reserve(s.size());
+        for (wchar_t ch : s) {
+            if (ch == L'\'') out += L"''";
+            else out += ch;
+        }
+        return out;
+    };
+    auto encodePsBase64 = [](const std::wstring& script) {
+        static constexpr wchar_t kB64[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::vector<uint8_t> bytes;
+        bytes.reserve(script.size() * 2);
+        for (wchar_t ch : script) {
+            uint16_t u = static_cast<uint16_t>(ch);
+            bytes.push_back(static_cast<uint8_t>(u & 0xFF));
+            bytes.push_back(static_cast<uint8_t>((u >> 8) & 0xFF));
+        }
+        std::wstring out;
+        out.reserve(((bytes.size() + 2) / 3) * 4);
+        for (size_t i = 0; i < bytes.size(); i += 3) {
+            uint32_t b0 = bytes[i];
+            uint32_t b1 = (i + 1 < bytes.size()) ? bytes[i + 1] : 0;
+            uint32_t b2 = (i + 2 < bytes.size()) ? bytes[i + 2] : 0;
+            uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push_back(kB64[(triple >> 18) & 0x3F]);
+            out.push_back(kB64[(triple >> 12) & 0x3F]);
+            out.push_back((i + 1 < bytes.size()) ? kB64[(triple >> 6) & 0x3F] : L'=');
+            out.push_back((i + 2 < bytes.size()) ? kB64[triple & 0x3F] : L'=');
+        }
+        return out;
+    };
+
+    std::wstring psScript =
+        L"Get-AppxPackage -AllUsers -Package '" + escapePsSingleQuoted(app.packageFullName) + L"' | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue; "
+        L"Get-AppxProvisionedPackage -Online | Where-Object { $_.PackageName -eq '" + escapePsSingleQuoted(app.packageFullName) +
+        L"' -or $_.DisplayName -eq '" + escapePsSingleQuoted(app.displayName) +
+        L"' } | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue";
+
+    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encodePsBase64(psScript);
 
     STARTUPINFOW si = { sizeof(si) };
     si.dwFlags = STARTF_USESHOWWINDOW;

@@ -115,7 +115,7 @@ namespace {
             // Set Application Logo Icon in titlebar
             HICON hBigIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
             HICON hSmallIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-                                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+                                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED);
             if (hBigIcon) SendMessage(hWnd, WM_SETICON, ICON_BIG, (LPARAM)hBigIcon);
             if (hSmallIcon) SendMessage(hWnd, WM_SETICON, ICON_SMALL, (LPARAM)hSmallIcon);
 
@@ -483,12 +483,13 @@ bool ScanProgressDialog::Show(HWND hWndParent,
                              std::vector<LeftoverItem>& leftovers) {
     const wchar_t* CLASS_NAME = L"ZeroScanDlgClass";
 
+    HBRUSH hBgBrush = CreateSolidBrush(CLR_BG);
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc = ScanWndProc;
     wc.hInstance = GetModuleHandle(nullptr);
     wc.lpszClassName = CLASS_NAME;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(CLR_BG);
+    wc.hbrBackground = hBgBrush;
 
     RegisterClassExW(&wc);
 
@@ -537,6 +538,7 @@ bool ScanProgressDialog::Show(HWND hWndParent,
     EnableWindow(hWndParent, TRUE);
     SetActiveWindow(hWndParent);
     UnregisterClassW(CLASS_NAME, GetModuleHandle(nullptr));
+    if (hBgBrush) DeleteObject(hBgBrush);
 
     return ctx.isCompleted.load();
 }

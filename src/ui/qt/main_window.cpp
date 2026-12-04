@@ -4,12 +4,13 @@
 #include <QMessageBox>
 #include <QDesktopServices>
 #include <QUrl>
+#include <QFileInfo>
 #include <QApplication>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
-    setWindowTitle(QString::fromWCharArray(L"Zero 0.0.2-beta (Cross-Platform)"));
+    setWindowTitle(QString::fromWCharArray(L"Zero 0.0.3-beta (Cross-Platform)"));
     resize(1120, 700);
 
     m_scanner = ZeroCore::IAppScanner::CreatePlatformScanner();
@@ -94,7 +95,7 @@ void MainWindow::setupUi() {
 
     // Processes
     auto *menuProcesses = mb->addMenu(tr("&Processes"));
-    menuProcesses->addAction(tr("&View Processes"), this, &MainWindow::onSwitchToProcesses, QKeySequence(Qt::CTRL | Qt::Key_3));
+    menuProcesses->addAction(tr("&View Processes"), this, &MainWindow::onSwitchToProcesses);
     menuProcesses->addAction(tr("&End Task"), this, &MainWindow::onEndTask, QKeySequence(Qt::Key_Delete));
 
     // View
@@ -133,7 +134,7 @@ void MainWindow::setupUi() {
     });
     menuHelp->addSeparator();
     menuHelp->addAction(tr("&About Zero..."), [this]() {
-        QMessageBox::about(this, tr("About Zero"), tr("Zero 0.0.2-beta\n\nCross-Platform Standalone Uninstaller and Task Manager.\nC++ & Qt."));
+        QMessageBox::about(this, tr("About Zero"), tr("Zero 0.0.3-beta\n\nCross-Platform Standalone Uninstaller and Task Manager.\nC++ & Qt."));
     });
 }
 
@@ -415,12 +416,17 @@ void MainWindow::onUpdateProcesses() {
 
     for (size_t i = 0; i < m_procs.size(); ++i) {
         const auto &proc = m_procs[i];
+        QString name = QString::fromStdWString(proc.name);
+        if (proc.instanceCount > 1) {
+            name += QString(" (%1)").arg(proc.instanceCount);
+        }
+        if (auto *it = m_table->item(static_cast<int>(i), 0)) it->setText(name);
         if (auto *it = m_table->item(static_cast<int>(i), 1)) it->setText(QString::fromStdWString(proc.cpuText));
         if (auto *it = m_table->item(static_cast<int>(i), 2)) it->setText(QString::fromStdWString(proc.memoryText));
         if (auto *it = m_table->item(static_cast<int>(i), 3)) it->setText(QString::fromStdWString(proc.diskText));
         if (auto *it = m_table->item(static_cast<int>(i), 4)) it->setText(QString::fromStdWString(proc.networkText));
     }
-    updateStatusBarText();
+    onFilterChanged(m_searchEdit->text());
 }
 
 void MainWindow::onFilterChanged(const QString &text) {
@@ -482,7 +488,7 @@ void MainWindow::onTableDoubleClicked(int row, int) {
         if (row >= 0 && row < static_cast<int>(m_procs.size())) {
             QString path = QString::fromStdWString(m_procs[row].fullPath);
             if (!path.isEmpty()) {
-                QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+                QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
             }
         }
     } else {

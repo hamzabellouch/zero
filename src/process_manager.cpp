@@ -297,7 +297,9 @@ void ProcessManager::UpdateSnapshot() {
             }
         }
 
-        proc.friendlyName = GetFriendlyName(proc.fullPath, proc.exeName);
+        if (proc.friendlyName.empty()) {
+            proc.friendlyName = GetFriendlyName(proc.fullPath, proc.exeName);
+        }
         proc.hIcon = GetOrLoadIcon(proc.fullPath);
 
         totalDiskActivity += proc.diskBytesPerSec;
