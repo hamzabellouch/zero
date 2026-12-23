@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.zero.uninstaller</id>
+  <name>Zero</name>
+  <summary>Fast, lightweight standalone uninstaller and leftover cleaner</summary>
+  <metadata_license>Apache-2.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="com.hamzabellouch">
+    <name>Hamza Bellouch</name>
+  </developer>
+  <description>
+    <p>Zero is a fast, lightweight standalone uninstaller, leftover cleaner, and process manager.</p>
+  </description>
+  <url type="homepage">https://github.com/hamzabellouch/zero</url>
+  <launchable type="desktop-id">zero.desktop</launchable>
+  <releases>
+    <release version="0.1.0-beta" date="2026-12-23"/>
+  </releases>
+</component>

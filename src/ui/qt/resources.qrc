@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="app.png">../../app.png</file>
+    </qresource>
+</RCC>

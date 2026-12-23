@@ -4,7 +4,7 @@
 int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName("Zero");
-    app.setApplicationVersion("0.0.4-beta");
+    app.setApplicationVersion("0.1.0-beta");
 
     MainWindow window;
     window.show();

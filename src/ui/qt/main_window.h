@@ -7,8 +7,11 @@
 #include <QTimer>
 #include <QMenuBar>
 #include <QMenu>
+#include <QAction>
 #include <QHeaderView>
+#include <QKeyEvent>
 #include <memory>
+#include <vector>
 #include "../../platform/app_scanner.h"
 #include "../../platform/process_engine.h"
 #include "../../platform/leftover_cleaner.h"
@@ -20,6 +23,9 @@ public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override = default;
 
+protected:
+    bool eventFilter(QObject *obj, QEvent *event) override;
+
 private slots:
     void onRefresh();
     void onFilterChanged(const QString &text);
@@ -30,7 +36,20 @@ private slots:
     void onTableDoubleClicked(int row, int column);
     void onContextMenu(const QPoint &pos);
     void onHeaderClicked(int logicalIndex);
+    void onUninstallSelected();
+    void onForceRemoveSelected();
+    void onScanLeftoversSelected();
+    void onOpenAppFolder();
+    void onSearchAppOnline();
     void onEndTask();
+    void onOpenProcessLocation();
+    void onShowProcessProperties();
+    void onSearchProcessOnline();
+    void onExportHtml();
+    void onExportCsv();
+    void onExportTxt();
+    void onCheckUpdates();
+    void onAbout();
 
 private:
     enum class ViewMode { DesktopApps, StoreApps, Processes };
@@ -45,10 +64,23 @@ private:
     ZeroCore::SystemStats m_sysStats;
 
     QTableWidget *m_table = nullptr;
+    QWidget *m_bottomBar = nullptr;
     QLineEdit *m_searchEdit = nullptr;
     QLabel *m_statusLabel = nullptr;
     QTimer *m_timer = nullptr;
 
+    QMenu *m_menuFile = nullptr;
+    QMenu *m_menuAction = nullptr;
+    QMenu *m_menuView = nullptr;
+    QMenu *m_menuSettings = nullptr;
+    QMenu *m_menuHelp = nullptr;
+    QAction *m_actionExportHtml = nullptr;
+    QAction *m_actionExportCsv = nullptr;
+    QAction *m_actionExportTxt = nullptr;
+    QAction *m_actionExit = nullptr;
+    QAction *m_actionRefreshView = nullptr;
+    QAction *m_actionCheckUpdates = nullptr;
+    QAction *m_actionAbout = nullptr;
     QAction *m_actionDesktop = nullptr;
     QAction *m_actionStore = nullptr;
     QAction *m_actionProcesses = nullptr;
@@ -57,19 +89,40 @@ private:
     QAction *m_actionCompact = nullptr;
     QAction *m_actionNormal = nullptr;
     QAction *m_actionLarge = nullptr;
+    QAction *m_actionLangEn = nullptr;
+    QAction *m_actionLangAr = nullptr;
+    QAction *m_actionLangFr = nullptr;
+
+    enum class AppLanguage { English = 0, Arabic = 1, French = 2 };
+    AppLanguage m_language = AppLanguage::English;
 
     bool m_isDarkMode = true;
-    int m_rowSizeMode = 0; // Default: Compact Cards
+    int m_rowSizeMode = 0; // Default: Compact Cards (matches Windows)
     int m_appSortColumn = 0;
     bool m_appSortAscending = true;
+    int m_procSortColumn = 1; // Default: CPU descending
+    bool m_procSortAscending = false;
 
     void setupUi();
+    void rebuildActionMenu();
     void applyDarkTheme();
     void applyLightTheme();
     void setRowSizeMode(int mode);
+    void setLanguage(AppLanguage lang, bool persist = true);
+    QString trText(const char *en, const char *ar, const char *fr) const;
+    QString settingsIniPath() const;
+    void loadSettings();
+    void saveSettings();
     void sortApps();
+    void sortProcesses();
     void loadApps(bool store = false);
     void loadProcesses();
-    void updateTableColumns();
+    void updateProcessHeaders();
     void updateStatusBarText();
+    int getSelectedIndex() const;
+    QIcon resolveAppIcon(const ZeroCore::AppInfo &app) const;
+    QIcon resolveProcessIcon(const ZeroCore::ProcessInfo &proc) const;
+    void showLeftoversDialog(const ZeroCore::AppInfo &app);
+    int currentIconSize() const;
+    int currentRowHeight() const;
 };

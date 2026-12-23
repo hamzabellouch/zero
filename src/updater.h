@@ -10,6 +10,8 @@ struct ReleaseInfo {
     std::wstring htmlUrl;
     std::wstring downloadUrl;
     std::wstring assetName;
+    std::wstring expectedSha256;
+    std::wstring checksumUrl;
     bool isUpdateAvailable = false;
     bool checkSucceeded = false;
     std::wstring errorMessage;

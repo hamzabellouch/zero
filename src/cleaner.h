@@ -45,9 +45,10 @@ public:
     // Deletes selected leftover items safely (files sent to Recycle Bin)
     static bool DeleteSelectedItems(std::vector<LeftoverItem>& items, std::vector<std::wstring>& errors);
 
-private:
     // Safety check: returns true if path or name is a protected Windows system component
     static bool IsSafeToScanOrDelete(const std::wstring& pathOrName);
+
+private:
 
     // Normalizes strings for comparison (lowercasing, removing special characters/versions)
     static std::wstring NormalizeForSearch(const std::wstring& input);

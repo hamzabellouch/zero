@@ -25,6 +25,7 @@
 // Menu Commands
 #define IDM_FILE_EXPORT_HTML    3001
 #define IDM_FILE_EXPORT_CSV     3002
+#define IDM_FILE_EXPORT_TXT     3036
 #define IDM_FILE_EXIT           3003
 
 #define IDM_ACTION_UNINSTALL    3004
@@ -52,6 +53,9 @@
 #define IDM_SETTINGS_SIZE_COMPACT 3022
 #define IDM_SETTINGS_SIZE_NORMAL  3023
 #define IDM_SETTINGS_SIZE_LARGE   3024
+#define IDM_SETTINGS_LANG_EN      3040
+#define IDM_SETTINGS_LANG_AR      3041
+#define IDM_SETTINGS_LANG_FR      3042
 
 // Sort Commands
 #define IDM_SORT_NAME_ASC         3030

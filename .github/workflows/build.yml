@@ -21,11 +21,45 @@ jobs:
         run: |
           .\build.bat
 
+      - name: Sign Windows Binary (Optional)
+        env:
+          WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_PASSWORD)) {
+            Write-Host "No Windows code-signing secrets configured; skipping Authenticode signing."
+            exit 0
+          }
+          $certPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_BASE64))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if (-not $signtool) {
+              throw "signtool.exe not found in Windows SDK."
+            }
+            & $signtool.FullName sign /f $certPath /p $env:WINDOWS_SIGN_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 bin/Zero.exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+          } finally {
+            if (Test-Path $certPath) { Remove-Item -Force $certPath }
+          }
+
+      - name: Generate SHA-256 Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 bin/Zero.exe).Hash.ToLower()
+          Set-Content -Path bin/Zero.exe.sha256 -Value "$hash  Zero.exe" -Encoding Ascii -NoNewline
+
       - name: Upload Windows Binary
         uses: actions/upload-artifact@v4
         with:
           name: Zero-Windows-Portable
-          path: bin/Zero.exe
+          path: |
+            bin/Zero.exe
+            bin/Zero.exe.sha256
 
   build-linux:
     name: Linux Portable (AppImage / TGZ)
@@ -46,16 +80,38 @@ jobs:
         run: |
           cmake --build build --config Release
 
-      - name: Package Linux
+      - name: Package Linux (TGZ & DEB)
         run: |
           cd build
           cpack -G TGZ
+          cpack -G DEB || true
+
+      - name: Build Portable AppImage
+        run: |
+          cmake --install build --prefix AppDir/usr
+          curl -fsSL -o linuxdeploy-x86_64.AppImage "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+          curl -fsSL -o linuxdeploy-plugin-qt-x86_64.AppImage "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
+          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-qt-x86_64.AppImage
+          export QMAKE="$(command -v qmake6 || command -v qmake)"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export NO_STRIP=1
+          export VERSION="0.1.0-beta"
+          ./linuxdeploy-x86_64.AppImage \
+            --appdir AppDir \
+            --desktop-file AppDir/usr/share/applications/zero.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/512x512/apps/zero.png \
+            --plugin qt \
+            --output appimage
+          mv *.AppImage build/
 
       - name: Upload Linux Package
         uses: actions/upload-artifact@v4
         with:
           name: Zero-Linux-Portable
-          path: build/*.tar.gz
+          path: |
+            build/*.AppImage
+            build/*.deb
+            build/*.tar.gz
 
   build-macos:
     name: macOS Portable (DMG / App)
@@ -66,6 +122,22 @@ jobs:
       - name: Install Dependencies
         run: |
           brew install cmake qt@6
+
+      - name: Generate macOS Icon (Zero.icns)
+        run: |
+          mkdir -p Zero.iconset
+          sips -z 16 16     src/app.png --out Zero.iconset/icon_16x16.png
+          sips -z 32 32     src/app.png --out Zero.iconset/icon_16x16@2x.png
+          sips -z 32 32     src/app.png --out Zero.iconset/icon_32x32.png
+          sips -z 64 64     src/app.png --out Zero.iconset/icon_32x32@2x.png
+          sips -z 128 128   src/app.png --out Zero.iconset/icon_128x128.png
+          sips -z 256 256   src/app.png --out Zero.iconset/icon_128x128@2x.png
+          sips -z 256 256   src/app.png --out Zero.iconset/icon_256x256.png
+          sips -z 512 512   src/app.png --out Zero.iconset/icon_256x256@2x.png
+          sips -z 512 512   src/app.png --out Zero.iconset/icon_512x512.png
+          sips -z 1024 1024 src/app.png --out Zero.iconset/icon_512x512@2x.png
+          iconutil -c icns Zero.iconset -o src/platform/macos/Zero.icns
+          rm -rf Zero.iconset
 
       - name: Configure CMake
         run: |

@@ -75,21 +75,14 @@ cl.exe /nologo /O2 /W3 /MT /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /DWIN32_
     build\app.res ^
     /link /SUBSYSTEM:WINDOWS /MACHINE:X64 ^
     /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /OPT:REF /OPT:ICF /GUARD:CF ^
-    user32.lib gdi32.lib gdiplus.lib comctl32.lib comdlg32.lib shell32.lib shlwapi.lib advapi32.lib ole32.lib dwmapi.lib uxtheme.lib psapi.lib version.lib iphlpapi.lib wininet.lib
+    user32.lib gdi32.lib gdiplus.lib comctl32.lib comdlg32.lib shell32.lib shlwapi.lib advapi32.lib ole32.lib dwmapi.lib uxtheme.lib psapi.lib version.lib iphlpapi.lib wininet.lib bcrypt.lib
 
 if errorlevel 1 (
     echo [ERROR] Compilation failed.
     exit /b 1
 )
 
-echo.
-echo ===================================================
-echo   BUILD SUCCESSFUL!
-echo   Executable generated at: bin\Zero.exe
-echo ===================================================
-dir "bin\Zero.exe"
-
-exit /b 0
+goto :post_build
 
 :compile_gcc
 if not exist "bin" mkdir "bin"
@@ -107,22 +100,45 @@ if errorlevel 1 (
 )
 
 echo [3/3] Compiling and Linking C++ Sources with GCC (Optimized / Static Standalone)...
-g++.exe -std=c++20 -O2 -mwindows -municode -static -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN ^
+g++.exe -std=c++20 -O2 -mwindows -municode -static -ffunction-sections -fdata-sections -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -D_FORTIFY_SOURCE=2 ^
     -o "bin\Zero.exe" ^
     src\main.cpp src\app_manager.cpp src\cleaner.cpp src\ui_leftovers_dlg.cpp src\ui_scan_dlg.cpp src\process_manager.cpp src\updater.cpp ^
     build\app.res.o ^
-    -lcomctl32 -lcomdlg32 -lshell32 -lshlwapi -ladvapi32 -lole32 -ldwmapi -luxtheme -lgdiplus -lpsapi -lversion -liphlpapi -lwininet -lws2_32 -loleaut32 -luuid -lgdi32 -luser32
+    -Wl,--dynamicbase -Wl,--high-entropy-va -Wl,--nxcompat -Wl,--gc-sections -s ^
+    -lcomctl32 -lcomdlg32 -lshell32 -lshlwapi -ladvapi32 -lole32 -ldwmapi -luxtheme -lgdiplus -lpsapi -lversion -liphlpapi -lwininet -lbcrypt -lws2_32 -loleaut32 -luuid -lgdi32 -luser32
 
 if errorlevel 1 (
     echo [ERROR] Compilation failed.
     exit /b 1
 )
 
+:post_build
+if exist "bin\Zero.old" del /f /q "bin\Zero.old" >nul 2>&1
+
+:: Optional Authenticode signing (requires SIGN_CERT_PATH and SIGN_CERT_PASSWORD env vars)
+if defined SIGN_CERT_PATH if defined SIGN_CERT_PASSWORD (
+    where signtool.exe >nul 2>&1
+    if !errorlevel! equ 0 (
+        echo [Sign] Signing bin\Zero.exe with Authenticode certificate...
+        signtool.exe sign /f "%SIGN_CERT_PATH%" /p "%SIGN_CERT_PASSWORD%" /fd sha256 /tr http://timestamp.digicert.com /td sha256 "bin\Zero.exe"
+        if errorlevel 1 (
+            echo [ERROR] Code signing failed.
+            exit /b 1
+        )
+    ) else (
+        echo [WARN] SIGN_CERT_PATH is set, but signtool.exe was not found in PATH. Skipping signing.
+    )
+)
+
+:: Generate SHA-256 checksum file alongside Zero.exe
+powershell -NoProfile -Command "$h=(Get-FileHash -Algorithm SHA256 'bin\Zero.exe').Hash.ToLower(); Set-Content -Path 'bin\Zero.exe.sha256' -Value ($h + '  Zero.exe') -Encoding Ascii -NoNewline" >nul 2>&1
+
 echo.
 echo ===================================================
 echo   BUILD SUCCESSFUL!
 echo   Executable generated at: bin\Zero.exe
+echo   Checksum generated at:   bin\Zero.exe.sha256
 echo ===================================================
-dir "bin\Zero.exe"
+dir "bin\Zero.exe" "bin\Zero.exe.sha256"
 
 exit /b 0

@@ -132,8 +132,9 @@ namespace ZeroCore {
         }
 
         bool ForceRemove(const AppInfo& app, std::string& errorMsg) override {
-            std::string appPath(app.installLocation.begin(), app.installLocation.end());
-            if (!appPath.empty() && fs::exists(appPath)) {
+            std::string appPath = WstringToUtf8(app.installLocation);
+            std::error_code ec;
+            if (!appPath.empty() && fs::exists(appPath, ec)) {
                 try {
                     fs::remove_all(appPath);
                     return true;
@@ -142,6 +143,7 @@ namespace ZeroCore {
                     return false;
                 }
             }
+            errorMsg = "Application path does not exist.";
             return false;
         }
 

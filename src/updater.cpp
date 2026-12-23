@@ -6,6 +6,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <wininet.h>
+#include <bcrypt.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
 #include <shlwapi.h>
@@ -18,12 +19,13 @@
 #include <cwctype>
 
 #pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "shlwapi.lib")
 
 namespace {
-    const wchar_t* CURRENT_VERSION_STR = L"0.0.4-beta";
+    const wchar_t* CURRENT_VERSION_STR = L"0.1.0-beta";
     const wchar_t* GITHUB_REPO_URL      = L"https://github.com/hamzabellouch/zero";
     const wchar_t* GITHUB_RELEASES_URL  = L"https://github.com/hamzabellouch/zero/releases";
     const wchar_t* GITHUB_API_URL       = L"https://api.github.com/repos/hamzabellouch/zero/releases/latest";
@@ -63,6 +65,7 @@ namespace {
     struct AssetInfo {
         std::wstring name;
         std::wstring downloadUrl;
+        std::wstring digest;
     };
 
     struct SemVer {
@@ -267,11 +270,13 @@ namespace {
             std::wstring objJson = assetsJson.substr(pos, objEnd - pos + 1);
             std::wstring name = ExtractJsonField(objJson, L"name");
             std::wstring downloadUrl = ExtractJsonField(objJson, L"browser_download_url");
+            std::wstring digest = ExtractJsonField(objJson, L"digest");
 
             if (!name.empty() && !downloadUrl.empty()) {
                 AssetInfo info;
                 info.name = name;
                 info.downloadUrl = downloadUrl;
+                info.digest = digest;
                 result.push_back(info);
             }
 
@@ -279,6 +284,185 @@ namespace {
         }
 
         return result;
+    }
+
+    bool IsHexCharW(wchar_t ch) {
+        return (ch >= L'0' && ch <= L'9') ||
+               (ch >= L'a' && ch <= L'f') ||
+               (ch >= L'A' && ch <= L'F');
+    }
+
+    std::wstring NormalizeSha256Hex(const std::wstring& raw) {
+        std::wstring s = raw;
+        while (!s.empty() && iswspace(s.front())) s.erase(s.begin());
+        while (!s.empty() && iswspace(s.back())) s.pop_back();
+        if (s.size() > 7 && _wcsnicmp(s.c_str(), L"sha256:", 7) == 0) {
+            s = s.substr(7);
+            while (!s.empty() && iswspace(s.front())) s.erase(s.begin());
+        }
+        if (s.size() != 64) return L"";
+        for (wchar_t& ch : s) {
+            if (!IsHexCharW(ch)) return L"";
+            ch = (wchar_t)towlower(ch);
+        }
+        return s;
+    }
+
+    std::wstring ComputeFileSha256(const std::wstring& filePath) {
+        HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) return L"";
+
+        BCRYPT_ALG_HANDLE hAlg = nullptr;
+        BCRYPT_HASH_HANDLE hHash = nullptr;
+        DWORD hashObjectSize = 0, dataSize = 0, hashLength = 0;
+        std::vector<UCHAR> hashObject;
+        std::vector<UCHAR> hashBuffer;
+        std::wstring result;
+
+        if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0 &&
+            BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&hashObjectSize, sizeof(DWORD), &dataSize, 0) >= 0 &&
+            BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH, (PUCHAR)&hashLength, sizeof(DWORD), &dataSize, 0) >= 0) {
+            hashObject.resize(hashObjectSize);
+            hashBuffer.resize(hashLength);
+            if (BCryptCreateHash(hAlg, &hHash, hashObject.data(), hashObjectSize, nullptr, 0, 0) >= 0) {
+                UCHAR chunk[32768];
+                DWORD bytesRead = 0;
+                bool readOk = true;
+                while (ReadFile(hFile, chunk, sizeof(chunk), &bytesRead, nullptr) && bytesRead > 0) {
+                    if (BCryptHashData(hHash, chunk, bytesRead, 0) < 0) {
+                        readOk = false;
+                        break;
+                    }
+                }
+                if (readOk && BCryptFinishHash(hHash, hashBuffer.data(), hashLength, 0) >= 0) {
+                    static const wchar_t hexDigits[] = L"0123456789abcdef";
+                    result.reserve(hashLength * 2);
+                    for (DWORD i = 0; i < hashLength; ++i) {
+                        result.push_back(hexDigits[(hashBuffer[i] >> 4) & 0xF]);
+                        result.push_back(hexDigits[hashBuffer[i] & 0xF]);
+                    }
+                }
+            }
+        }
+
+        if (hHash) BCryptDestroyHash(hHash);
+        if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+        CloseHandle(hFile);
+        return result;
+    }
+
+    std::wstring ParseSha256FromChecksumText(const std::string& content, const std::wstring& assetName) {
+        std::istringstream iss(content);
+        std::string line;
+        std::wstring firstValid;
+        while (std::getline(iss, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+                line.pop_back();
+            }
+            if (line.size() < 64) continue;
+
+            std::string hexPart = line.substr(0, 64);
+            std::wstring wHex(hexPart.begin(), hexPart.end());
+            std::wstring normalized = NormalizeSha256Hex(wHex);
+            if (normalized.empty()) continue;
+
+            if (firstValid.empty()) firstValid = normalized;
+
+            // Match filename if line has "<hash>  <filename>" or "<hash> *<filename>"
+            if (line.size() > 64 && !assetName.empty()) {
+                std::wstring wLine(line.begin() + 64, line.end());
+                if (ContainsIgnoreCase(wLine, assetName)) {
+                    return normalized;
+                }
+            }
+        }
+        return firstValid;
+    }
+
+    std::wstring FetchExpectedSha256FromUrl(const std::wstring& url, const std::wstring& assetName) {
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+        if (!hInternet) return L"";
+
+        DWORD timeoutMs = 8000;
+        InternetSetOptionW(hInternet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+        InternetSetOptionW(hInternet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+
+        std::wstring currentUrl = url;
+        HINTERNET hUrl = nullptr;
+        for (int redirectCount = 0; redirectCount < 5; ++redirectCount) {
+            hUrl = InternetOpenUrlW(hInternet, currentUrl.c_str(),
+                                    L"User-Agent: Zero-Updater/0.1.0\r\n", -1,
+                                    INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE, 0);
+            if (!hUrl) break;
+
+            DWORD statusCode = 0;
+            DWORD statusSize = sizeof(statusCode);
+            if (HttpQueryInfoW(hUrl, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &statusCode, &statusSize, nullptr)) {
+                if (statusCode == 301 || statusCode == 302 || statusCode == 307 || statusCode == 308) {
+                    wchar_t redirectLocation[2048] = { 0 };
+                    DWORD locSize = sizeof(redirectLocation);
+                    if (HttpQueryInfoW(hUrl, HTTP_QUERY_LOCATION, redirectLocation, &locSize, nullptr)) {
+                        InternetCloseHandle(hUrl);
+                        hUrl = nullptr;
+                        currentUrl = redirectLocation;
+                        continue;
+                    }
+                }
+                if (statusCode != 200) {
+                    InternetCloseHandle(hUrl);
+                    hUrl = nullptr;
+                }
+            }
+            break;
+        }
+
+        if (!hUrl) {
+            InternetCloseHandle(hInternet);
+            return L"";
+        }
+
+        std::string content;
+        char buffer[4096];
+        DWORD bytesRead = 0;
+        const size_t kMaxChecksumBytes = 65536;
+        while (content.size() < kMaxChecksumBytes && InternetReadFile(hUrl, buffer, sizeof(buffer), &bytesRead) && bytesRead > 0) {
+            content.append(buffer, bytesRead);
+        }
+
+        InternetCloseHandle(hUrl);
+        InternetCloseHandle(hInternet);
+        return ParseSha256FromChecksumText(content, assetName);
+    }
+
+    bool IsValidPeExecutable(const std::wstring& filePath) {
+        HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) return false;
+
+        LARGE_INTEGER fileSize = {};
+        bool valid = false;
+        if (GetFileSizeEx(hFile, &fileSize) && fileSize.QuadPart >= (LONGLONG)sizeof(IMAGE_DOS_HEADER)) {
+            IMAGE_DOS_HEADER dos = {};
+            DWORD bytesRead = 0;
+            if (ReadFile(hFile, &dos, sizeof(dos), &bytesRead, nullptr) &&
+                bytesRead == sizeof(dos) &&
+                dos.e_magic == IMAGE_DOS_SIGNATURE &&
+                dos.e_lfanew > 0 &&
+                (LONGLONG)dos.e_lfanew + 4 <= fileSize.QuadPart) {
+                LARGE_INTEGER offset = {};
+                offset.QuadPart = dos.e_lfanew;
+                DWORD peSig = 0;
+                if (SetFilePointerEx(hFile, offset, nullptr, FILE_BEGIN) &&
+                    ReadFile(hFile, &peSig, sizeof(peSig), &bytesRead, nullptr) &&
+                    bytesRead == sizeof(peSig) &&
+                    peSig == IMAGE_NT_SIGNATURE) {
+                    valid = true;
+                }
+            }
+        }
+        CloseHandle(hFile);
+        return valid;
     }
 
     bool RunHiddenProcess(const std::wstring& cmd) {
@@ -412,21 +596,18 @@ namespace {
             break;
         }
         case UpdateState::UpToDate: {
-            int btnW1 = ScaleDpi(130, dpi);
-            int btnW2 = ScaleDpi(90, dpi);
+            int btnW = ScaleDpi(92, dpi);
             ShowWindow(ctx->hBtnCancel, SW_HIDE);
+            ShowWindow(ctx->hBtnSecondary, SW_HIDE);
 
-            SetWindowPos(ctx->hBtnPrimary, nullptr, width - margin - btnW2, btnY, btnW2, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
+            SetWindowPos(ctx->hBtnPrimary, nullptr, width - margin - btnW, btnY, btnW, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
             SetWindowTextW(ctx->hBtnPrimary, L"OK");
-
-            SetWindowPos(ctx->hBtnSecondary, nullptr, width - margin - btnW2 - ScaleDpi(10, dpi) - btnW1, btnY, btnW1, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
-            SetWindowTextW(ctx->hBtnSecondary, L"Go to GitHub");
             break;
         }
         case UpdateState::UpdateAvailable: {
+            ShowWindow(ctx->hBtnSecondary, SW_HIDE);
             if (!ctx->releaseInfo.downloadUrl.empty()) {
                 int btnW1 = ScaleDpi(145, dpi); // Update In-Place
-                int btnW2 = ScaleDpi(120, dpi); // Go to GitHub
                 int btnW3 = ScaleDpi(90, dpi);  // Later
 
                 int x = width - margin;
@@ -435,21 +616,12 @@ namespace {
                 SetWindowPos(ctx->hBtnCancel, nullptr, x, btnY, btnW3, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
                 SetWindowTextW(ctx->hBtnCancel, L"Later");
 
-                x -= (btnW2 + ScaleDpi(10, dpi));
-                SetWindowPos(ctx->hBtnSecondary, nullptr, x, btnY, btnW2, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
-                SetWindowTextW(ctx->hBtnSecondary, L"Go to GitHub");
-
                 x -= (btnW1 + ScaleDpi(10, dpi));
                 SetWindowPos(ctx->hBtnPrimary, nullptr, x, btnY, btnW1, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
                 SetWindowTextW(ctx->hBtnPrimary, L"Update In-Place");
             } else {
-                int btnW1 = ScaleDpi(130, dpi); // Go to GitHub
-                int btnW2 = ScaleDpi(90, dpi);  // Close
-
+                int btnW2 = ScaleDpi(92, dpi);  // Close
                 ShowWindow(ctx->hBtnCancel, SW_HIDE);
-
-                SetWindowPos(ctx->hBtnSecondary, nullptr, width - margin - btnW2 - ScaleDpi(10, dpi) - btnW1, btnY, btnW1, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
-                SetWindowTextW(ctx->hBtnSecondary, L"Go to GitHub");
 
                 SetWindowPos(ctx->hBtnPrimary, nullptr, width - margin - btnW2, btnY, btnW2, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
                 SetWindowTextW(ctx->hBtnPrimary, L"Close");
@@ -471,14 +643,11 @@ namespace {
             break;
         }
         case UpdateState::Error: {
-            int btnW1 = ScaleDpi(130, dpi);
-            int btnW2 = ScaleDpi(90, dpi);
+            int btnW = ScaleDpi(92, dpi);
             ShowWindow(ctx->hBtnCancel, SW_HIDE);
+            ShowWindow(ctx->hBtnSecondary, SW_HIDE);
 
-            SetWindowPos(ctx->hBtnSecondary, nullptr, width - margin - btnW2 - ScaleDpi(10, dpi) - btnW1, btnY, btnW1, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
-            SetWindowTextW(ctx->hBtnSecondary, L"Go to GitHub");
-
-            SetWindowPos(ctx->hBtnPrimary, nullptr, width - margin - btnW2, btnY, btnW2, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
+            SetWindowPos(ctx->hBtnPrimary, nullptr, width - margin - btnW, btnY, btnW, btnHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
             SetWindowTextW(ctx->hBtnPrimary, L"Close");
             break;
         }
@@ -486,7 +655,7 @@ namespace {
     }
 
     void CheckThreadProc(UpdateContext* ctx) {
-        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.4", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.1.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
         if (!hInternet) {
             ctx->releaseInfo.checkSucceeded = false;
             ctx->releaseInfo.errorMessage = L"Failed to initialize network interface.";
@@ -502,7 +671,7 @@ namespace {
         HINTERNET hUrl = InternetOpenUrlW(
             hInternet,
             GITHUB_API_URL,
-            L"User-Agent: Zero-Updater/0.0.4\r\nAccept: application/vnd.github.v3+json\r\n",
+            L"User-Agent: Zero-Updater/0.1.0\r\nAccept: application/vnd.github.v3+json\r\n",
             -1,
             flags,
             0
@@ -579,6 +748,7 @@ namespace {
             if (EndsWithIgnoreCase(a.name, L".exe")) {
                 ctx->releaseInfo.downloadUrl = a.downloadUrl;
                 ctx->releaseInfo.assetName = a.name;
+                ctx->releaseInfo.expectedSha256 = NormalizeSha256Hex(a.digest);
                 break;
             }
         }
@@ -588,6 +758,7 @@ namespace {
                 if (ContainsIgnoreCase(a.name, L"windows") && EndsWithIgnoreCase(a.name, L".zip")) {
                     ctx->releaseInfo.downloadUrl = a.downloadUrl;
                     ctx->releaseInfo.assetName = a.name;
+                    ctx->releaseInfo.expectedSha256 = NormalizeSha256Hex(a.digest);
                     break;
                 }
             }
@@ -598,7 +769,29 @@ namespace {
                 if (EndsWithIgnoreCase(a.name, L".zip")) {
                     ctx->releaseInfo.downloadUrl = a.downloadUrl;
                     ctx->releaseInfo.assetName = a.name;
+                    ctx->releaseInfo.expectedSha256 = NormalizeSha256Hex(a.digest);
                     break;
+                }
+            }
+        }
+
+        // Find companion SHA-256 checksum asset as fallback when API digest is absent
+        if (!ctx->releaseInfo.assetName.empty()) {
+            std::wstring exactChecksumName = ctx->releaseInfo.assetName + L".sha256";
+            for (const auto& a : assets) {
+                if (_wcsicmp(a.name.c_str(), exactChecksumName.c_str()) == 0) {
+                    ctx->releaseInfo.checksumUrl = a.downloadUrl;
+                    break;
+                }
+            }
+            if (ctx->releaseInfo.checksumUrl.empty()) {
+                for (const auto& a : assets) {
+                    if (EndsWithIgnoreCase(a.name, L".sha256") ||
+                        _wcsicmp(a.name.c_str(), L"SHA256SUMS.txt") == 0 ||
+                        _wcsicmp(a.name.c_str(), L"checksums.txt") == 0) {
+                        ctx->releaseInfo.checksumUrl = a.downloadUrl;
+                        break;
+                    }
                 }
             }
         }
@@ -625,7 +818,7 @@ namespace {
         DeleteFileW(tmpFile.c_str());
         DeleteFileW(newExePath.c_str());
 
-        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.0.4", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.1.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
         if (!hInternet) {
             {
                 std::lock_guard<std::mutex> lk(ctx->mtx);
@@ -647,7 +840,7 @@ namespace {
 
         for (int redirectCount = 0; redirectCount < 5; ++redirectCount) {
             hUrl = InternetOpenUrlW(hInternet, currentUrl.c_str(),
-                                    L"User-Agent: Zero-Updater/0.0.4\r\n", -1,
+                                    L"User-Agent: Zero-Updater/0.1.0\r\n", -1,
                                     INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0);
             if (!hUrl) break;
 
@@ -739,6 +932,30 @@ namespace {
             return;
         }
 
+        // Verify SHA-256 integrity when provided by GitHub API digest or checksum asset
+        std::wstring expectedSha256;
+        std::wstring checksumUrl;
+        {
+            std::lock_guard<std::mutex> lk(ctx->mtx);
+            expectedSha256 = ctx->releaseInfo.expectedSha256;
+            checksumUrl = ctx->releaseInfo.checksumUrl;
+        }
+        if (expectedSha256.empty() && !checksumUrl.empty()) {
+            expectedSha256 = FetchExpectedSha256FromUrl(checksumUrl, assetName);
+        }
+        if (!expectedSha256.empty()) {
+            std::wstring actualSha256 = ComputeFileSha256(tmpFile);
+            if (actualSha256.empty() || _wcsicmp(actualSha256.c_str(), expectedSha256.c_str()) != 0) {
+                DeleteFileW(tmpFile.c_str());
+                {
+                    std::lock_guard<std::mutex> lk(ctx->mtx);
+                    ctx->downloadError = L"Update failed SHA-256 integrity verification.";
+                }
+                PostMessageW(ctx->hWnd, WM_APP_DOWNLOAD_FINISHED, FALSE, 0);
+                return;
+            }
+        }
+
         // Handle Zip vs Direct Exe
         bool isZip = EndsWithIgnoreCase(assetName, L".zip");
         if (isZip) {
@@ -773,6 +990,16 @@ namespace {
             {
                 std::lock_guard<std::mutex> lk(ctx->mtx);
                 ctx->downloadError = L"Failed to extract new Zero executable.";
+            }
+            PostMessageW(ctx->hWnd, WM_APP_DOWNLOAD_FINISHED, FALSE, 0);
+            return;
+        }
+
+        if (!IsValidPeExecutable(newExePath)) {
+            DeleteFileW(newExePath.c_str());
+            {
+                std::lock_guard<std::mutex> lk(ctx->mtx);
+                ctx->downloadError = L"Downloaded file is not a valid Windows executable.";
             }
             PostMessageW(ctx->hWnd, WM_APP_DOWNLOAD_FINISHED, FALSE, 0);
             return;

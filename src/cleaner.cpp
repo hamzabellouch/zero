@@ -2,10 +2,13 @@
 #include <filesystem>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
+#include <winsvc.h>
 #include <algorithm>
 #include <regex>
 #include <cwctype>
 #include <sstream>
+#include <unordered_set>
 
 #pragma comment(lib, "shell32.lib")
 
@@ -737,10 +740,616 @@ namespace {
         SHFILEOPSTRUCTW fileOp = { 0 };
         fileOp.wFunc = FO_DELETE;
         fileOp.pFrom = fromBuf.data();
-        fileOp.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT;
+        fileOp.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
 
         int res = SHFileOperationW(&fileOp);
         return (res == 0 && !fileOp.fAnyOperationsAborted);
+    }
+
+    // Minimal Restart Manager ABI definitions so we can load rstrtmgr.dll dynamically
+    // without requiring extra import library changes across MSVC and MinGW toolchains.
+    struct RmUniqueProcess {
+        DWORD dwProcessId;
+        FILETIME ProcessStartTime;
+    };
+
+    struct RmProcessInfo {
+        RmUniqueProcess Process;
+        WCHAR strAppName[256];
+        WCHAR strServiceShortName[64];
+        UINT ApplicationType;
+        ULONG AppStatus;
+        DWORD TSSessionId;
+        BOOL bRestartable;
+    };
+
+    using FnRmStartSession = DWORD(WINAPI*)(DWORD*, DWORD, WCHAR[]);
+    using FnRmRegisterResources = DWORD(WINAPI*)(DWORD, UINT, LPCWSTR[], UINT, RmUniqueProcess[], UINT, LPCWSTR[]);
+    using FnRmGetList = DWORD(WINAPI*)(DWORD, UINT*, UINT*, RmProcessInfo[], LPDWORD);
+    using FnRmEndSession = DWORD(WINAPI*)(DWORD);
+
+    void EnableDebugPrivilegeOnce() {
+        static bool attempted = false;
+        if (attempted) return;
+        attempted = true;
+
+        HANDLE hToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
+            return;
+        }
+
+        LUID luid = { 0 };
+        if (LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &luid)) {
+            TOKEN_PRIVILEGES tp = { 0 };
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid = luid;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        }
+        CloseHandle(hToken);
+    }
+
+    std::wstring NormalizePathForCompare(const std::wstring& rawPath) {
+        std::wstring p = ToLower(rawPath);
+        std::replace(p.begin(), p.end(), L'/', L'\\');
+        if (p.rfind(L"\\\\?\\", 0) == 0) {
+            p = p.substr(4);
+        }
+        while (p.size() > 3 && p.back() == L'\\') {
+            p.pop_back();
+        }
+        return p;
+    }
+
+    bool IsPathEqualOrUnder(const std::wstring& candidatePath, const std::wstring& rootPath) {
+        std::wstring cand = NormalizePathForCompare(candidatePath);
+        std::wstring root = NormalizePathForCompare(rootPath);
+        if (cand.empty() || root.empty()) return false;
+        if (cand == root) return true;
+        return (cand.size() > root.size() &&
+                cand.compare(0, root.size(), root) == 0 &&
+                cand[root.size()] == L'\\');
+    }
+
+    bool IsSafePathForProcessUnlock(const std::wstring& path) {
+        if (!Cleaner::IsSafeToScanOrDelete(path)) return false;
+
+        std::wstring norm = NormalizePathForCompare(path);
+        if (norm.length() <= 3) return false;
+
+        // Never kill processes/services for anything inside the Windows directory
+        wchar_t winDir[MAX_PATH] = { 0 };
+        if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+            if (IsPathEqualOrUnder(norm, winDir)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::wstring ExtractExePathFromCommandLine(const std::wstring& rawCmd) {
+        std::wstring cmd = rawCmd;
+        Trim(cmd);
+        if (cmd.empty()) return L"";
+
+        if (cmd.rfind(L"\\??\\", 0) == 0) {
+            cmd = cmd.substr(4);
+        }
+
+        if (cmd.front() == L'"') {
+            size_t closeQuote = cmd.find(L'"', 1);
+            if (closeQuote != std::wstring::npos) {
+                return cmd.substr(1, closeQuote - 1);
+            }
+            return cmd.substr(1);
+        }
+
+        std::wstring lower = ToLower(cmd);
+        for (const wchar_t* ext : { L".exe", L".sys" }) {
+            size_t pos = lower.find(ext);
+            while (pos != std::wstring::npos) {
+                size_t endPos = pos + wcslen(ext);
+                if (endPos == cmd.size() || iswspace(cmd[endPos])) {
+                    return cmd.substr(0, endPos);
+                }
+                pos = lower.find(ext, endPos);
+            }
+        }
+
+        size_t firstSpace = cmd.find_first_of(L" \t");
+        if (firstSpace != std::wstring::npos) {
+            return cmd.substr(0, firstSpace);
+        }
+        return cmd;
+    }
+
+    std::wstring GetFileNameLower(const std::wstring& path) {
+        size_t pos = path.find_last_of(L"\\/");
+        std::wstring name = (pos != std::wstring::npos) ? path.substr(pos + 1) : path;
+        return ToLower(name);
+    }
+
+    bool IsProtectedProcess(DWORD pid, const std::wstring& exeNameOrPath, const std::wstring& fullPath) {
+        if (pid <= 4 || pid == GetCurrentProcessId()) {
+            return true;
+        }
+
+        static const std::unordered_set<std::wstring> kProtectedExes = {
+            L"system", L"registry", L"smss.exe", L"csrss.exe", L"wininit.exe",
+            L"services.exe", L"lsass.exe", L"lsaiso.exe", L"svchost.exe",
+            L"winlogon.exe", L"dwm.exe", L"explorer.exe", L"taskmgr.exe",
+            L"audiodg.exe", L"fontdrvhost.exe", L"sihost.exe", L"ctfmon.exe",
+            L"conhost.exe", L"spoolsv.exe", L"msmpeng.exe", L"nissrv.exe",
+            L"securityhealthservice.exe", L"searchindexer.exe", L"zero.exe"
+        };
+
+        std::wstring exeLower = GetFileNameLower(exeNameOrPath);
+        if (kProtectedExes.find(exeLower) != kProtectedExes.end()) {
+            return true;
+        }
+
+        if (!fullPath.empty()) {
+            std::wstring fullLower = NormalizePathForCompare(fullPath);
+            std::wstring fullExeLower = GetFileNameLower(fullLower);
+            if (kProtectedExes.find(fullExeLower) != kProtectedExes.end()) {
+                return true;
+            }
+            if (fullLower.find(L"\\windows\\system32\\") != std::wstring::npos ||
+                fullLower.find(L"\\windows\\syswow64\\") != std::wstring::npos ||
+                fullLower.find(L"\\windows\\winsxs\\") != std::wstring::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool IsProtectedService(const std::wstring& serviceName) {
+        std::wstring lower = ToLower(serviceName);
+        static const std::unordered_set<std::wstring> kProtectedServices = {
+            L"rpcss", L"dcomlaunch", L"plugplay", L"winmgmt", L"eventlog",
+            L"schedule", L"trustedinstaller", L"wuauserv", L"mpssvc", L"bfe",
+            L"lanmanserver", L"lanmanworkstation", L"dhcp", L"dnscache",
+            L"themes", L"wsearch", L"bits", L"cryptsvc", L"samss", L"profsvc",
+            L"audiosrv", L"audioendpointbuilder", L"brokerinfrastructure",
+            L"systemeventsbroker", L"timebrokersvc", L"camsvc", L"appidsvc",
+            L"seclogon", L"sens", L"shellhwdetection", L"storageservice",
+            L"sysmain", L"wersvc", L"windefend", L"securityhealthservice", L"wscsvc"
+        };
+        return kProtectedServices.find(lower) != kProtectedServices.end();
+    }
+
+    std::wstring QueryProcessImagePathByPid(DWORD pid) {
+        std::wstring result;
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hProc) {
+            wchar_t buf[MAX_PATH * 2] = { 0 };
+            DWORD len = static_cast<DWORD>(std::size(buf));
+            if (QueryFullProcessImageNameW(hProc, 0, buf, &len) && len > 0) {
+                result.assign(buf, len);
+            }
+            CloseHandle(hProc);
+        }
+        return result;
+    }
+
+    bool IsFileLikelyLocked(const std::wstring& filePath) {
+        HANDLE hFile = CreateFileW(
+            filePath.c_str(),
+            DELETE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr
+        );
+        if (hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(hFile);
+            return false;
+        }
+        DWORD err = GetLastError();
+        return (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED);
+    }
+
+    std::vector<std::wstring> CollectLockedCandidateFiles(const std::wstring& targetPath, bool isFolder) {
+        std::vector<std::wstring> lockedFiles;
+        if (!isFolder) {
+            lockedFiles.push_back(targetPath);
+            return lockedFiles;
+        }
+
+        std::vector<std::wstring> fallbackExecutables;
+        std::error_code ec;
+        size_t inspected = 0;
+        constexpr size_t kMaxInspect = 2000;
+        constexpr size_t kMaxRegister = 64;
+
+        for (fs::recursive_directory_iterator it(targetPath, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (++inspected > kMaxInspect) break;
+
+            std::error_code entryEc;
+            if (!it->is_regular_file(entryEc)) continue;
+
+            std::wstring filePath = it->path().wstring();
+            if (IsFileLikelyLocked(filePath)) {
+                lockedFiles.push_back(filePath);
+                if (lockedFiles.size() >= kMaxRegister) break;
+            } else if (fallbackExecutables.size() < kMaxRegister) {
+                std::wstring ext = ToLower(it->path().extension().wstring());
+                if (ext == L".exe" || ext == L".dll" || ext == L".ocx" || ext == L".sys") {
+                    fallbackExecutables.push_back(filePath);
+                }
+            }
+        }
+
+        if (lockedFiles.empty()) {
+            return fallbackExecutables;
+        }
+        return lockedFiles;
+    }
+
+    void QueryRestartManagerLocks(const std::vector<std::wstring>& files,
+                                  std::set<DWORD>& outPids,
+                                  std::set<std::wstring>& outServices) {
+        if (files.empty()) return;
+
+        HMODULE hRm = LoadLibraryW(L"rstrtmgr.dll");
+        if (!hRm) return;
+
+        auto pRmStartSession = reinterpret_cast<FnRmStartSession>(GetProcAddress(hRm, "RmStartSession"));
+        auto pRmRegisterResources = reinterpret_cast<FnRmRegisterResources>(GetProcAddress(hRm, "RmRegisterResources"));
+        auto pRmGetList = reinterpret_cast<FnRmGetList>(GetProcAddress(hRm, "RmGetList"));
+        auto pRmEndSession = reinterpret_cast<FnRmEndSession>(GetProcAddress(hRm, "RmEndSession"));
+
+        if (!pRmStartSession || !pRmRegisterResources || !pRmGetList || !pRmEndSession) {
+            FreeLibrary(hRm);
+            return;
+        }
+
+        DWORD dwSession = 0;
+        WCHAR szSessionKey[64] = { 0 };
+        if (pRmStartSession(&dwSession, 0, szSessionKey) != ERROR_SUCCESS) {
+            FreeLibrary(hRm);
+            return;
+        }
+
+        std::vector<LPCWSTR> filePtrs;
+        filePtrs.reserve(files.size());
+        for (const auto& f : files) {
+            filePtrs.push_back(f.c_str());
+        }
+
+        if (pRmRegisterResources(dwSession, static_cast<UINT>(filePtrs.size()), filePtrs.data(),
+                                 0, nullptr, 0, nullptr) == ERROR_SUCCESS) {
+            UINT nProcInfoNeeded = 0;
+            UINT nProcInfo = 0;
+            DWORD dwReason = 0;
+            DWORD res = pRmGetList(dwSession, &nProcInfoNeeded, &nProcInfo, nullptr, &dwReason);
+            if (res == ERROR_MORE_DATA && nProcInfoNeeded > 0) {
+                std::vector<RmProcessInfo> procInfos(nProcInfoNeeded + 4);
+                nProcInfo = static_cast<UINT>(procInfos.size());
+                res = pRmGetList(dwSession, &nProcInfoNeeded, &nProcInfo, procInfos.data(), &dwReason);
+                if (res == ERROR_SUCCESS) {
+                    for (UINT i = 0; i < nProcInfo; ++i) {
+                        const auto& info = procInfos[i];
+                        // ApplicationType == 3 corresponds to RmService
+                        if (info.ApplicationType == 3 && info.strServiceShortName[0] != L'\0') {
+                            outServices.insert(info.strServiceShortName);
+                        } else if (info.Process.dwProcessId != 0) {
+                            outPids.insert(info.Process.dwProcessId);
+                        }
+                    }
+                }
+            }
+        }
+
+        pRmEndSession(dwSession);
+        FreeLibrary(hRm);
+    }
+
+    bool StopSingleServiceAndWait(SC_HANDLE hScm, const std::wstring& serviceName, std::set<std::wstring>& visited) {
+        std::wstring lowerName = ToLower(serviceName);
+        if (visited.find(lowerName) != visited.end() || IsProtectedService(lowerName)) {
+            return false;
+        }
+        visited.insert(lowerName);
+
+        SC_HANDLE hSvc = OpenServiceW(hScm, serviceName.c_str(),
+                                      SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS);
+        if (!hSvc) {
+            return false;
+        }
+
+        SERVICE_STATUS_PROCESS ssp = { 0 };
+        DWORD bytesNeeded = 0;
+        if (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO,
+                                 reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytesNeeded)) {
+            if (ssp.dwCurrentState == SERVICE_STOPPED) {
+                CloseServiceHandle(hSvc);
+                return true;
+            }
+        }
+
+        // Stop any active dependent services first
+        DWORD depBytesNeeded = 0;
+        DWORD depCount = 0;
+        if (!EnumDependentServicesW(hSvc, SERVICE_ACTIVE, nullptr, 0, &depBytesNeeded, &depCount) &&
+            GetLastError() == ERROR_MORE_DATA && depBytesNeeded > 0) {
+            std::vector<BYTE> depBuf(depBytesNeeded);
+            auto* deps = reinterpret_cast<LPENUM_SERVICE_STATUSW>(depBuf.data());
+            if (EnumDependentServicesW(hSvc, SERVICE_ACTIVE, deps, depBytesNeeded, &depBytesNeeded, &depCount)) {
+                for (DWORD i = 0; i < depCount; ++i) {
+                    if (deps[i].lpServiceName) {
+                        StopSingleServiceAndWait(hScm, deps[i].lpServiceName, visited);
+                    }
+                }
+            }
+        }
+
+        SERVICE_STATUS status = { 0 };
+        bool stopSent = (ControlService(hSvc, SERVICE_CONTROL_STOP, &status) != FALSE) ||
+                        (GetLastError() == ERROR_SERVICE_NOT_ACTIVE);
+
+        if (stopSent) {
+            ULONGLONG startTick = GetTickCount64();
+            while (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO,
+                                        reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytesNeeded)) {
+                if (ssp.dwCurrentState == SERVICE_STOPPED) {
+                    CloseServiceHandle(hSvc);
+                    return true;
+                }
+                if (GetTickCount64() - startTick > 6000) {
+                    break;
+                }
+                Sleep(150);
+            }
+        }
+
+        CloseServiceHandle(hSvc);
+        return false;
+    }
+
+    struct EnumCloseCtx {
+        const std::set<DWORD>* pids;
+    };
+
+    BOOL CALLBACK EnumWindowsCloseProc(HWND hwnd, LPARAM lParam) {
+        auto* ctx = reinterpret_cast<EnumCloseCtx*>(lParam);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != 0 && ctx->pids->find(pid) != ctx->pids->end()) {
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(hwnd, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &res);
+        }
+        return TRUE;
+    }
+
+    bool TerminateLockingProcesses(const std::set<DWORD>& candidatePids) {
+        std::set<DWORD> targetPids;
+        for (DWORD pid : candidatePids) {
+            std::wstring fullPath = QueryProcessImagePathByPid(pid);
+            if (!IsProtectedProcess(pid, fullPath, fullPath)) {
+                targetPids.insert(pid);
+            }
+        }
+
+        if (targetPids.empty()) return false;
+
+        // 1. Try graceful close first for processes owning windows
+        EnumCloseCtx ctx{ &targetPids };
+        EnumWindows(EnumWindowsCloseProc, reinterpret_cast<LPARAM>(&ctx));
+
+        std::vector<HANDLE> waitHandles;
+        for (DWORD pid : targetPids) {
+            HANDLE hProc = OpenProcess(SYNCHRONIZE, FALSE, pid);
+            if (hProc) waitHandles.push_back(hProc);
+        }
+        if (!waitHandles.empty()) {
+            DWORD count = static_cast<DWORD>(std::min<size_t>(waitHandles.size(), MAXIMUM_WAIT_OBJECTS));
+            WaitForMultipleObjects(count, waitHandles.data(), TRUE, 700);
+            for (HANDLE h : waitHandles) CloseHandle(h);
+        }
+
+        // 2. Force-terminate any target processes still running
+        bool terminatedAny = false;
+        for (DWORD pid : targetPids) {
+            HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+            if (!hProc) continue;
+
+            if (WaitForSingleObject(hProc, 0) == WAIT_TIMEOUT) {
+                if (TerminateProcess(hProc, 1)) {
+                    WaitForSingleObject(hProc, 2000);
+                    terminatedAny = true;
+                }
+            } else {
+                terminatedAny = true;
+            }
+            CloseHandle(hProc);
+        }
+
+        return terminatedAny;
+    }
+
+    bool UnlockPathForDeletion(const std::wstring& targetPath,
+                               bool isFolder,
+                               std::set<std::wstring>& outOwnedServices) {
+        if (!IsSafePathForProcessUnlock(targetPath)) {
+            return false;
+        }
+
+        EnableDebugPrivilegeOnce();
+
+        std::set<DWORD> lockingPids;
+        std::set<std::wstring> lockingServices;
+
+        // 1. Find running processes whose executable lives inside targetPath
+        HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (hSnap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe = { sizeof(pe) };
+            if (Process32FirstW(hSnap, &pe)) {
+                do {
+                    std::wstring fullPath = QueryProcessImagePathByPid(pe.th32ProcessID);
+                    if (!fullPath.empty() && IsPathEqualOrUnder(fullPath, targetPath)) {
+                        if (!IsProtectedProcess(pe.th32ProcessID, pe.szExeFile, fullPath)) {
+                            lockingPids.insert(pe.th32ProcessID);
+                        }
+                    }
+                } while (Process32NextW(hSnap, &pe));
+            }
+            CloseHandle(hSnap);
+        }
+
+        // 2. Find active Windows Services whose binary path is inside targetPath (or shares a locking PID)
+        SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
+        if (hScm) {
+            DWORD bytesNeeded = 0;
+            DWORD serviceCount = 0;
+            DWORD resumeHandle = 0;
+            EnumServicesStatusExW(hScm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE,
+                                  nullptr, 0, &bytesNeeded, &serviceCount, &resumeHandle, nullptr);
+            if (GetLastError() == ERROR_MORE_DATA && bytesNeeded > 0) {
+                std::vector<BYTE> buf(bytesNeeded);
+                resumeHandle = 0;
+                if (EnumServicesStatusExW(hScm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE,
+                                          buf.data(), bytesNeeded, &bytesNeeded, &serviceCount, &resumeHandle, nullptr)) {
+                    auto* svcs = reinterpret_cast<LPENUM_SERVICE_STATUS_PROCESSW>(buf.data());
+                    for (DWORD i = 0; i < serviceCount; ++i) {
+                        if (!svcs[i].lpServiceName) continue;
+                        std::wstring svcName = svcs[i].lpServiceName;
+                        if (IsProtectedService(svcName)) continue;
+
+                        bool matchesTarget = (svcs[i].ServiceStatusProcess.dwProcessId != 0 &&
+                                              lockingPids.find(svcs[i].ServiceStatusProcess.dwProcessId) != lockingPids.end());
+
+                        SC_HANDLE hSvc = OpenServiceW(hScm, svcName.c_str(), SERVICE_QUERY_CONFIG);
+                        if (hSvc) {
+                            DWORD cfgNeeded = 0;
+                            QueryServiceConfigW(hSvc, nullptr, 0, &cfgNeeded);
+                            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && cfgNeeded > 0) {
+                                std::vector<BYTE> cfgBuf(cfgNeeded);
+                                auto* pCfg = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(cfgBuf.data());
+                                if (QueryServiceConfigW(hSvc, pCfg, cfgNeeded, &cfgNeeded) && pCfg->lpBinaryPathName) {
+                                    std::wstring exePath = ExtractExePathFromCommandLine(pCfg->lpBinaryPathName);
+                                    if (!exePath.empty() && IsPathEqualOrUnder(exePath, targetPath)) {
+                                        matchesTarget = true;
+                                        outOwnedServices.insert(svcName);
+                                    }
+                                }
+                            }
+                            CloseServiceHandle(hSvc);
+                        }
+
+                        if (matchesTarget) {
+                            lockingServices.insert(svcName);
+                        }
+                    }
+                }
+            }
+            CloseServiceHandle(hScm);
+        }
+
+        // 3. Query Windows Restart Manager on locked files to catch external processes/services holding handles
+        std::vector<std::wstring> candidateFiles = CollectLockedCandidateFiles(targetPath, isFolder);
+        QueryRestartManagerLocks(candidateFiles, lockingPids, lockingServices);
+
+        bool acted = false;
+
+        // 4. Stop locking services cleanly before killing processes so SCM does not restart them
+        if (!lockingServices.empty()) {
+            SC_HANDLE hStopScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+            if (hStopScm) {
+                std::set<std::wstring> visited;
+                for (const auto& svcName : lockingServices) {
+                    if (StopSingleServiceAndWait(hStopScm, svcName, visited)) {
+                        acted = true;
+                    }
+                }
+                CloseServiceHandle(hStopScm);
+            }
+        }
+
+        // 5. Terminate any remaining locking processes
+        if (!lockingPids.empty()) {
+            if (TerminateLockingProcesses(lockingPids)) {
+                acted = true;
+            }
+        }
+
+        if (acted) {
+            Sleep(150);
+        }
+        return acted;
+    }
+
+    void DeleteOwnedServicesIfBinaryRemoved(const std::set<std::wstring>& ownedServices) {
+        if (ownedServices.empty()) return;
+
+        SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (!hScm) return;
+
+        for (const auto& svcName : ownedServices) {
+            if (IsProtectedService(svcName)) continue;
+            SC_HANDLE hSvc = OpenServiceW(hScm, svcName.c_str(), DELETE);
+            if (hSvc) {
+                DeleteService(hSvc);
+                CloseServiceHandle(hSvc);
+            }
+        }
+        CloseServiceHandle(hScm);
+    }
+
+    void ClearReadOnlyAttributes(const std::wstring& path, bool isFolder) {
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (!isFolder) return;
+
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            SetFileAttributesW(it->path().c_str(), FILE_ATTRIBUTE_NORMAL);
+        }
+    }
+
+    bool ScheduleDeleteOnReboot(const std::wstring& path, bool isFolder) {
+        if (!isFolder) {
+            return MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT) != FALSE;
+        }
+
+        std::vector<std::wstring> files;
+        std::vector<std::wstring> dirs;
+        std::error_code ec;
+
+        for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            std::error_code entryEc;
+            if (it->is_directory(entryEc)) {
+                dirs.push_back(it->path().wstring());
+            } else {
+                files.push_back(it->path().wstring());
+            }
+        }
+
+        bool allScheduled = true;
+        for (const auto& f : files) {
+            if (!MoveFileExW(f.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+                allScheduled = false;
+            }
+        }
+
+        // MoveFileExW requires directories to be empty when smss.exe removes them,
+        // so schedule deepest subdirectories first and the root directory last.
+        std::sort(dirs.begin(), dirs.end(), [](const std::wstring& a, const std::wstring& b) {
+            return a.size() > b.size();
+        });
+        for (const auto& d : dirs) {
+            if (!MoveFileExW(d.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+                allScheduled = false;
+            }
+        }
+        if (!MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+            allScheduled = false;
+        }
+
+        return allScheduled;
     }
 
     bool RunCommandHidden(const std::wstring& cmd, DWORD timeoutMs = 15000) {
@@ -868,30 +1477,69 @@ bool Cleaner::DeleteSelectedItems(std::vector<LeftoverItem>& items, std::vector<
                 continue;
             }
 
-            // Remove read-only attribute if set
-            SetFileAttributesW(item.fullPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+            bool isFolder = (item.type == LeftoverType::Folder);
+
+            // Remove read-only attributes if set
+            ClearReadOnlyAttributes(item.fullPath, isFolder);
 
             // Attempt safe removal to Recycle Bin first
-            if (!SafeDeleteToRecycleBin(item.fullPath)) {
-                // Fallback to direct removal
-                if (item.type == LeftoverType::Folder) {
-                    fs::remove_all(item.fullPath, ec);
+            bool deleted = SafeDeleteToRecycleBin(item.fullPath);
+
+            // If Recycle Bin deletion failed (e.g. file/folder in use by a background service or process),
+            // unlock any running processes/services using this path and retry Recycle Bin first.
+            std::set<std::wstring> ownedServices;
+            if (!deleted) {
+                if (UnlockPathForDeletion(item.fullPath, isFolder, ownedServices)) {
+                    ClearReadOnlyAttributes(item.fullPath, isFolder);
+                    deleted = SafeDeleteToRecycleBin(item.fullPath);
+                }
+            }
+
+            // Fallback to direct removal if Recycle Bin still failed
+            if (!deleted && fs::exists(item.fullPath, ec)) {
+                auto tryDirectRemove = [&](std::error_code& removeEc) {
+                    removeEc.clear();
+                    if (isFolder) {
+                        fs::remove_all(item.fullPath, removeEc);
+                    } else {
+                        fs::remove(item.fullPath, removeEc);
+                    }
+                    return !fs::exists(item.fullPath, removeEc);
+                };
+
+                deleted = tryDirectRemove(ec);
+
+                // Retry unlock + direct removal only while processes/services are actively being unlocked
+                if (!deleted) {
+                    for (int attempt = 0; attempt < 2 && !deleted; ++attempt) {
+                        if (!UnlockPathForDeletion(item.fullPath, isFolder, ownedServices)) {
+                            break;
+                        }
+                        ClearReadOnlyAttributes(item.fullPath, isFolder);
+                        deleted = tryDirectRemove(ec);
+                        if (!deleted) {
+                            Sleep(150);
+                        }
+                    }
+                }
+
+                // Try elevated takeown/icacls fallback if access denied (Error 5)
+                if (!deleted && isFolder && ec.value() == 5) {
+                    deleted = DeleteFolderWithPrivileges(item.fullPath);
+                }
+            } else {
+                deleted = !fs::exists(item.fullPath, ec);
+            }
+
+            if (deleted) {
+                DeleteOwnedServicesIfBinaryRemoved(ownedServices);
+            } else {
+                if (ScheduleDeleteOnReboot(item.fullPath, isFolder)) {
+                    errors.push_back(L"In use by system; scheduled for removal on next restart: " + item.fullPath);
                 } else {
-                    fs::remove(item.fullPath, ec);
+                    errors.push_back(L"Failed to delete file/folder: " + item.fullPath + L" (" + std::to_wstring(ec.value()) + L")");
                 }
-
-                if (ec) {
-                    // Try elevated takeown fallback if access denied (Error 5)
-                    bool recovered = false;
-                    if (ec.value() == 5 && item.type == LeftoverType::Folder) {
-                        recovered = DeleteFolderWithPrivileges(item.fullPath);
-                    }
-
-                    if (!recovered) {
-                        errors.push_back(L"Failed to delete file/folder: " + item.fullPath + L" (" + std::to_wstring(ec.value()) + L")");
-                        allSuccess = false;
-                    }
-                }
+                allSuccess = false;
             }
         } else if (item.type == LeftoverType::RegistryKey) {
             if (item.regRoot != nullptr && !item.regSubKey.empty()) {
