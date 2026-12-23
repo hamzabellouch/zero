@@ -24,21 +24,11 @@ Zero is built following modern C++20 standards, featuring an intelligent **Sibli
 Zero UI & Features:
 
 <div align="center">
-  <div>
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/1.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/2.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/3.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/4.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/5.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/6.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/7.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/8.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/9.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/10.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/11.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/12.jpg" width="30%" />
-    <img src="https://github.com/hamzabellouch/zero/blob/main/Images/13.jpg" width="30%" />
-  </div>
+  <img src="https://github.com/user-attachments/assets/00bfb337-7868-4408-9ae5-2b41df16a062" alt="Screenshot 1" width="45%" />
+  &nbsp;&nbsp;
+  <img src="https://github.com/user-attachments/assets/5348cd88-b0b2-4a32-9a77-a0ba4cb0f95a" alt="Screenshot 2" width="45%" />
+  <br><br>
+  <img src="https://github.com/user-attachments/assets/0c4837de-f29c-464b-83de-835559e244e8" alt="Screenshot 3" width="45%" />
 </div>
 
 <br>
