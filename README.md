@@ -6,6 +6,11 @@
 Cleanly uninstall desktop and store applications, eradicate leftover files and registry keys, and monitor system processes in real time with zero installation, zero bloat, and complete privacy.
 </p>
 
+> [!NOTE]
+> The project is actively under development and halfway complete. Core features are being built, with ongoing work on stability and upcoming improvements.
+> 
+> ![Project Progress](https://img.shields.io/badge/Progress-50%25-yellow?style=for-the-badge)
+
 <img width="2752" height="1536" alt="Zero" src="https://github.com/user-attachments/assets/354675a4-b343-43b0-a651-5031dd3def12" />
 
 
