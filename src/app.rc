@@ -9,8 +9,8 @@ IDI_APP_ICON ICON "app.ico"
 
 // Version Information
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     0,1,0,0
-PRODUCTVERSION  0,1,0,0
+FILEVERSION     0,1,1,0
+PRODUCTVERSION  0,1,1,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0
 FILEOS          VOS_NT_WINDOWS32
@@ -24,12 +24,12 @@ BEGIN
             VALUE "Comments", "https://github.com/hamzabellouch/zero\0"
             VALUE "CompanyName", "Hamza Bellouch\0"
             VALUE "FileDescription", "Zero\0"
-            VALUE "FileVersion", "0.1.0.0\0"
+            VALUE "FileVersion", "0.1.1.0\0"
             VALUE "InternalName", "Zero\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 Hamza Bellouch. All rights reserved.\0"
+            VALUE "LegalCopyright", "Copyright (C) 2027 Hamza Bellouch. All rights reserved.\0"
             VALUE "OriginalFilename", "Zero.exe\0"
             VALUE "ProductName", "Zero\0"
-            VALUE "ProductVersion", "0.1.0-beta\0"
+            VALUE "ProductVersion", "0.1.1-beta\0"
         END
     END
     BLOCK "VarFileInfo"

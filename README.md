@@ -98,7 +98,7 @@ Zero follows clean architecture principles for maximum execution speed, safety, 
 1. Go to the Releases page:
    https://github.com/hamzabellouch/zero/releases
 
-2. Download the latest binary for your operating system (`Zero.exe` for Windows, `.tar.gz` for Linux, or `.dmg` for macOS).
+2. Download the latest binary for your operating system (`Zero.exe` for Windows, `.AppImage` for Linux, or `.dmg` for macOS).
 
 3. Zero is **100% portable**: run the executable directly from any folder or USB flash drive — no installation wizard required.
 
@@ -137,7 +137,7 @@ To build the cross-platform Qt6 application on Linux or macOS:
 > There is always a possibility of error, so we assume no responsibility for any inaccuracies.
 
 
-### <a name="Copyright©2026"></a> Copyright © 2026
+### <a name="Copyright©2027"></a> Copyright © 2027
 
 Thank you for checking out Zero. If you have any feedback or suggestions, feel free to contact us:
 hamzabellouchcontact@gmail.com

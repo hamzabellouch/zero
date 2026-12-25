@@ -130,15 +130,11 @@ if defined SIGN_CERT_PATH if defined SIGN_CERT_PASSWORD (
     )
 )
 
-:: Generate SHA-256 checksum file alongside Zero.exe
-powershell -NoProfile -Command "$h=(Get-FileHash -Algorithm SHA256 'bin\Zero.exe').Hash.ToLower(); Set-Content -Path 'bin\Zero.exe.sha256' -Value ($h + '  Zero.exe') -Encoding Ascii -NoNewline" >nul 2>&1
-
 echo.
 echo ===================================================
 echo   BUILD SUCCESSFUL!
 echo   Executable generated at: bin\Zero.exe
-echo   Checksum generated at:   bin\Zero.exe.sha256
 echo ===================================================
-dir "bin\Zero.exe" "bin\Zero.exe.sha256"
+dir "bin\Zero.exe"
 
 exit /b 0

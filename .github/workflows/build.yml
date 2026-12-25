@@ -47,22 +47,15 @@ jobs:
             if (Test-Path $certPath) { Remove-Item -Force $certPath }
           }
 
-      - name: Generate SHA-256 Checksum
-        shell: pwsh
-        run: |
-          $hash = (Get-FileHash -Algorithm SHA256 bin/Zero.exe).Hash.ToLower()
-          Set-Content -Path bin/Zero.exe.sha256 -Value "$hash  Zero.exe" -Encoding Ascii -NoNewline
-
       - name: Upload Windows Binary
         uses: actions/upload-artifact@v4
         with:
           name: Zero-Windows-Portable
-          path: |
-            bin/Zero.exe
-            bin/Zero.exe.sha256
+          path: bin/Zero.exe
+          if-no-files-found: error
 
   build-linux:
-    name: Linux Portable (AppImage / TGZ)
+    name: Linux Portable (AppImage)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,41 +73,34 @@ jobs:
         run: |
           cmake --build build --config Release
 
-      - name: Package Linux (TGZ & DEB)
-        run: |
-          cd build
-          cpack -G TGZ
-          cpack -G DEB || true
-
       - name: Build Portable AppImage
         run: |
           cmake --install build --prefix AppDir/usr
-          curl -fsSL -o linuxdeploy-x86_64.AppImage "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
-          curl -fsSL -o linuxdeploy-plugin-qt-x86_64.AppImage "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
-          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-qt-x86_64.AppImage
+          curl -fsSL -o "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage" "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+          curl -fsSL -o "$RUNNER_TEMP/linuxdeploy-plugin-qt-x86_64.AppImage" "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
+          chmod +x "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage" "$RUNNER_TEMP/linuxdeploy-plugin-qt-x86_64.AppImage"
           export QMAKE="$(command -v qmake6 || command -v qmake)"
           export APPIMAGE_EXTRACT_AND_RUN=1
           export NO_STRIP=1
-          export VERSION="0.1.0-beta"
-          ./linuxdeploy-x86_64.AppImage \
+          export VERSION="0.1.1-beta"
+          "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage" \
             --appdir AppDir \
             --desktop-file AppDir/usr/share/applications/zero.desktop \
             --icon-file AppDir/usr/share/icons/hicolor/512x512/apps/zero.png \
             --plugin qt \
             --output appimage
-          mv *.AppImage build/
+          mv Zero*.AppImage build/Zero.AppImage
+          ls -lh build/Zero.AppImage
 
       - name: Upload Linux Package
         uses: actions/upload-artifact@v4
         with:
           name: Zero-Linux-Portable
-          path: |
-            build/*.AppImage
-            build/*.deb
-            build/*.tar.gz
+          path: build/Zero.AppImage
+          if-no-files-found: error
 
   build-macos:
-    name: macOS Portable (DMG / App)
+    name: macOS Portable (DMG)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -147,15 +133,19 @@ jobs:
         run: |
           cmake --build build --config Release
 
-      - name: Package macOS
+      - name: Package Standalone macOS DMG
         run: |
-          cd build
-          cpack -G DragNDrop || cpack -G TGZ
+          "$(brew --prefix qt@6)/bin/macdeployqt" build/Zero.app -always-overwrite
+          mkdir -p dmg_stage
+          cp -R build/Zero.app dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "Zero" -srcfolder dmg_stage -ov -format UDZO build/Zero.dmg
+          rm -rf dmg_stage
+          ls -lh build/Zero.dmg
 
-      - name: Upload macOS Artifacts
+      - name: Upload macOS Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Zero-macOS-Portable
-          path: |
-            build/*.dmg
-            build/*.tar.gz
+          path: build/Zero.dmg
+          if-no-files-found: error

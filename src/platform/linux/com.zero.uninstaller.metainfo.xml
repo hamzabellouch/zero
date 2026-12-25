@@ -14,6 +14,6 @@
   <url type="homepage">https://github.com/hamzabellouch/zero</url>
   <launchable type="desktop-id">zero.desktop</launchable>
   <releases>
-    <release version="0.1.0-beta" date="2026-12-23"/>
+    <release version="0.1.1-beta" date="2026-12-25"/>
   </releases>
 </component>

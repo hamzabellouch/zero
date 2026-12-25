@@ -31,7 +31,7 @@
 #include <cwctype>
 
 namespace {
-    const char *APP_VERSION_STR = "0.1.0-beta";
+    const char *APP_VERSION_STR = "0.1.1-beta";
     const char *GITHUB_API_LATEST = "https://api.github.com/repos/hamzabellouch/zero/releases/latest";
     const char *GITHUB_RELEASES_URL = "https://github.com/hamzabellouch/zero/releases";
 
@@ -1372,7 +1372,7 @@ void MainWindow::onCheckUpdates() {
     proc.start(QStringLiteral("curl"), QStringList()
         << QStringLiteral("-fsSL")
         << QStringLiteral("--max-time") << QStringLiteral("8")
-        << QStringLiteral("-H") << QStringLiteral("User-Agent: Zero-Updater/0.1.0")
+        << QStringLiteral("-H") << QStringLiteral("User-Agent: Zero-Updater/0.1.1")
         << QString::fromLatin1(GITHUB_API_LATEST));
 
     bool ok = proc.waitForFinished(10000) && proc.exitCode() == 0;

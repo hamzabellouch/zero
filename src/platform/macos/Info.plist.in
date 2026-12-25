@@ -19,11 +19,11 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.1.1</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0.0</string>
+    <string>0.1.1.0</string>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright (C) 2026 Hamza Bellouch. All rights reserved.</string>
+    <string>Copyright (C) 2027 Hamza Bellouch. All rights reserved.</string>
     <key>ZeroHomepageURL</key>
     <string>https://github.com/hamzabellouch/zero</string>
     <key>LSMinimumSystemVersion</key>
