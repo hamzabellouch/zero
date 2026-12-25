@@ -12,10 +12,7 @@ jobs:
     name: Windows Standalone Portable (Win32)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup MSVC
-        uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/checkout@v7
 
       - name: Build Standalone Zero.exe
         run: |
@@ -48,7 +45,7 @@ jobs:
           }
 
       - name: Upload Windows Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Zero-Windows-Portable
           path: bin/Zero.exe
@@ -58,7 +55,7 @@ jobs:
     name: Linux Portable (AppImage)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Dependencies
         run: |
@@ -93,7 +90,7 @@ jobs:
           ls -lh build/Zero.AppImage
 
       - name: Upload Linux Package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Zero-Linux-Portable
           path: build/Zero.AppImage
@@ -103,7 +100,7 @@ jobs:
     name: macOS Portable (DMG)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Dependencies
         run: |
@@ -144,7 +141,7 @@ jobs:
           ls -lh build/Zero.dmg
 
       - name: Upload macOS Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Zero-macOS-Portable
           path: build/Zero.dmg
