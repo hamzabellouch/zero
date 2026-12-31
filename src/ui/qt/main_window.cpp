@@ -1954,7 +1954,7 @@ void MainWindow::onCheckUpdates() {
         bar->setRange(0, 100);
         bar->setValue(0);
 
-        QNetworkRequest dlReq(QUrl(chosenAsset.downloadUrl));
+        QNetworkRequest dlReq{QUrl(chosenAsset.downloadUrl)};
         dlReq.setRawHeader("User-Agent", APP_USER_AGENT);
         dlReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 
@@ -2078,7 +2078,7 @@ void MainWindow::onCheckUpdates() {
             startDownload(chosenAsset.sha256);
             return;
         }
-        QNetworkRequest chkReq(QUrl(checksumAssetUrl));
+        QNetworkRequest chkReq{QUrl(checksumAssetUrl)};
         chkReq.setRawHeader("User-Agent", APP_USER_AGENT);
         chkReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         QNetworkReply *chkReply = nam.get(chkReq);
@@ -2095,7 +2095,7 @@ void MainWindow::onCheckUpdates() {
     };
 
     // Initial async GitHub API request (no external curl dependency!)
-    QNetworkRequest req(QUrl(QString::fromLatin1(GITHUB_API_LATEST)));
+    QNetworkRequest req{QUrl(QString::fromLatin1(GITHUB_API_LATEST))};
     req.setRawHeader("User-Agent", APP_USER_AGENT);
     req.setRawHeader("Accept", "application/vnd.github.v3+json");
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
