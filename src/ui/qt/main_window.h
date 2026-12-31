@@ -10,6 +10,8 @@
 #include <QAction>
 #include <QHeaderView>
 #include <QKeyEvent>
+#include <QHash>
+#include <QIcon>
 #include <memory>
 #include <vector>
 #include "../../platform/app_scanner.h"
@@ -30,7 +32,6 @@ private slots:
     void onRefresh();
     void onFilterChanged(const QString &text);
     void onSwitchToDesktopApps();
-    void onSwitchToStoreApps();
     void onSwitchToProcesses();
     void onUpdateProcesses();
     void onTableDoubleClicked(int row, int column);
@@ -52,7 +53,7 @@ private slots:
     void onAbout();
 
 private:
-    enum class ViewMode { DesktopApps, StoreApps, Processes };
+    enum class ViewMode { DesktopApps, Processes };
     ViewMode m_currentMode = ViewMode::DesktopApps;
 
     std::unique_ptr<ZeroCore::IAppScanner> m_scanner;
@@ -82,7 +83,6 @@ private:
     QAction *m_actionCheckUpdates = nullptr;
     QAction *m_actionAbout = nullptr;
     QAction *m_actionDesktop = nullptr;
-    QAction *m_actionStore = nullptr;
     QAction *m_actionProcesses = nullptr;
     QAction *m_actionDark = nullptr;
     QAction *m_actionLight = nullptr;
@@ -103,6 +103,9 @@ private:
     int m_procSortColumn = 1; // Default: CPU descending
     bool m_procSortAscending = false;
 
+    mutable QHash<QString, QIcon> m_iconCache;
+    mutable QHash<QString, QString> m_linuxExeIconMap;
+
     void setupUi();
     void rebuildActionMenu();
     void applyDarkTheme();
@@ -110,16 +113,19 @@ private:
     void setRowSizeMode(int mode);
     void setLanguage(AppLanguage lang, bool persist = true);
     QString trText(const char *en, const char *ar, const char *fr) const;
+    QString formatLeftoverType(ZeroCore::LeftoverType type) const;
     QString settingsIniPath() const;
     void loadSettings();
     void saveSettings();
     void sortApps();
     void sortProcesses();
-    void loadApps(bool store = false);
+    void loadApps();
     void loadProcesses();
     void updateProcessHeaders();
     void updateStatusBarText();
     int getSelectedIndex() const;
+    void rebuildLinuxExeIconMap();
+    QIcon resolveLinuxIconName(const QString &iconName) const;
     QIcon resolveAppIcon(const ZeroCore::AppInfo &app) const;
     QIcon resolveProcessIcon(const ZeroCore::ProcessInfo &proc) const;
     void showLeftoversDialog(const ZeroCore::AppInfo &app);

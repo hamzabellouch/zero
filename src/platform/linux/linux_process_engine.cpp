@@ -9,13 +9,45 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <thread>
 #include <csignal>
+#include <cctype>
 #include <unistd.h>
 #include <sys/types.h>
 
 namespace fs = std::filesystem;
 
 namespace ZeroCore {
+
+    namespace {
+        bool IsWholeBlockDevice(const std::string& name) {
+            if (name.rfind("loop", 0) == 0 || name.rfind("ram", 0) == 0 ||
+                name.rfind("dm-", 0) == 0 || name.rfind("sr", 0) == 0) {
+                return false;
+            }
+            if (name.rfind("nvme", 0) == 0) {
+                // Whole NVMe disk looks like "nvme0n1"; partitions add "p1", "p2", etc.
+                auto pPos = name.find('p', name.find('n'));
+                return pPos == std::string::npos;
+            }
+            if ((name.rfind("sd", 0) == 0 || name.rfind("vd", 0) == 0 ||
+                 name.rfind("hd", 0) == 0 || name.rfind("xvd", 0) == 0) &&
+                !name.empty() && std::isalpha(static_cast<unsigned char>(name.back()))) {
+                return true;
+            }
+            return false;
+        }
+
+        uint64_t ReadNicLinkSpeedBytesPerSec(const std::string& iface) {
+            std::ifstream f("/sys/class/net/" + iface + "/speed");
+            long long mbps = 0;
+            if (f >> mbps && mbps > 0) {
+                return static_cast<uint64_t>(mbps) * 1000ULL * 1000ULL / 8ULL;
+            }
+            // Fallback assumption: 100 Mbps
+            return 100ULL * 1000ULL * 1000ULL / 8ULL;
+        }
+    }
 
     class LinuxProcessEngine : public IProcessEngine {
     public:
@@ -27,13 +59,15 @@ namespace ZeroCore {
         }
 
         void UpdateSnapshot() override {
-            CalculateSystemStats();
-
             auto now = std::chrono::steady_clock::now();
-            uint64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            uint64_t nowMs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count()
+            );
+
+            CalculateSystemStats(nowMs);
 
             struct RawProc {
-                uint32_t pid;
+                uint32_t pid = 0;
                 std::wstring name;
                 std::wstring exeName;
                 std::wstring fullPath;
@@ -53,29 +87,42 @@ namespace ZeroCore {
                 std::error_code entryEc;
                 if (!entry.is_directory(entryEc)) continue;
                 std::string stem = entry.path().filename().string();
-                if (!std::all_of(stem.begin(), stem.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) continue;
+                if (stem.empty() || !std::all_of(stem.begin(), stem.end(),
+                    [](unsigned char c) { return std::isdigit(c) != 0; })) {
+                    continue;
+                }
 
-                uint32_t pid = static_cast<uint32_t>(std::stoul(stem));
+                uint32_t pid = 0;
+                try {
+                    pid = static_cast<uint32_t>(std::stoul(stem));
+                } catch (...) {
+                    continue;
+                }
                 std::string procPath = "/proc/" + stem;
 
                 RawProc proc;
                 proc.pid = pid;
 
                 // 1. Name & Full path
-                char exeBuf[1024] = { 0 };
+                char exeBuf[4096] = { 0 };
                 ssize_t len = readlink((procPath + "/exe").c_str(), exeBuf, sizeof(exeBuf) - 1);
                 if (len > 0) {
-                    std::string full(exeBuf, len);
-                    proc.fullPath = std::wstring(full.begin(), full.end());
+                    std::string full(exeBuf, static_cast<size_t>(len));
+                    const std::string deletedSuffix = " (deleted)";
+                    if (full.size() > deletedSuffix.size() &&
+                        full.compare(full.size() - deletedSuffix.size(), deletedSuffix.size(), deletedSuffix) == 0) {
+                        full.erase(full.size() - deletedSuffix.size());
+                    }
+                    proc.fullPath = Utf8ToWstring(full);
                     std::string exe = fs::path(full).filename().string();
-                    proc.exeName = std::wstring(exe.begin(), exe.end());
+                    proc.exeName = Utf8ToWstring(exe);
                     proc.name = proc.exeName;
                 } else {
-                    // Fallback to /proc/[pid]/comm
                     std::ifstream commFile(procPath + "/comm");
                     std::string comm;
-                    if (commFile >> comm) {
-                        proc.name = std::wstring(comm.begin(), comm.end());
+                    if (std::getline(commFile, comm)) {
+                        while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+                        proc.name = Utf8ToWstring(comm);
                         proc.exeName = proc.name;
                     }
                 }
@@ -89,7 +136,7 @@ namespace ZeroCore {
                         std::stringstream ss(line.substr(6));
                         uint64_t kb = 0;
                         if (ss >> kb) {
-                            proc.memoryBytes = kb * 1024;
+                            proc.memoryBytes = kb * 1024ULL;
                         }
                         break;
                     }
@@ -107,13 +154,14 @@ namespace ZeroCore {
                         int ppid, pgrp, session, tty_nr, tpgid;
                         unsigned flags;
                         uint64_t minflt, cminflt, majflt, cmajflt, utime, stime;
-                        if (ss >> state >> ppid >> pgrp >> session >> tty_nr >> tpgid >> flags >> minflt >> cminflt >> majflt >> cmajflt >> utime >> stime) {
+                        if (ss >> state >> ppid >> pgrp >> session >> tty_nr >> tpgid >> flags
+                               >> minflt >> cminflt >> majflt >> cmajflt >> utime >> stime) {
                             totalTicks = utime + stime;
                         }
                     }
                 }
 
-                // 4. Disk I/O from /proc/[pid]/io
+                // 4. Disk I/O from /proc/[pid]/io (readable for current user's processes or as root)
                 uint64_t diskTotalBytes = 0;
                 std::ifstream ioFile(procPath + "/io");
                 while (std::getline(ioFile, line)) {
@@ -138,7 +186,9 @@ namespace ZeroCore {
                         if (totalTicks >= itPrev->second.cpuTicks) {
                             uint64_t deltaTicks = totalTicks - itPrev->second.cpuTicks;
                             double procSeconds = static_cast<double>(deltaTicks) / static_cast<double>(m_clockTicks);
-                            proc.cpuPercent = std::clamp((procSeconds / deltaSec / static_cast<double>(m_numCores)) * 100.0, 0.0, 100.0);
+                            proc.cpuPercent = std::clamp(
+                                (procSeconds / deltaSec / static_cast<double>(m_numCores)) * 100.0, 0.0, 100.0
+                            );
                         }
                         if (diskTotalBytes >= itPrev->second.diskBytes) {
                             proc.diskBytesPerSec = static_cast<double>(diskTotalBytes - itPrev->second.diskBytes) / deltaSec;
@@ -147,7 +197,7 @@ namespace ZeroCore {
                 }
 
                 newPrev[pid] = pd;
-                rawList.push_back(proc);
+                rawList.push_back(std::move(proc));
             }
 
             m_prevData = std::move(newPrev);
@@ -165,6 +215,9 @@ namespace ZeroCore {
                     grouped[idx].cpuPercent += r.cpuPercent;
                     grouped[idx].memoryBytes += r.memoryBytes;
                     grouped[idx].diskBytesPerSec += r.diskBytesPerSec;
+                    if (grouped[idx].fullPath.empty() && !r.fullPath.empty()) {
+                        grouped[idx].fullPath = r.fullPath;
+                    }
                 } else {
                     ProcessInfo item;
                     item.pid = r.pid;
@@ -177,7 +230,7 @@ namespace ZeroCore {
                     item.memoryBytes = r.memoryBytes;
                     item.diskBytesPerSec = r.diskBytesPerSec;
                     groupMap[r.name] = grouped.size();
-                    grouped.push_back(item);
+                    grouped.push_back(std::move(item));
                 }
             }
 
@@ -195,13 +248,31 @@ namespace ZeroCore {
         SystemStats GetSystemStats() const override { return m_sysStats; }
 
         bool TerminateProcessGroup(const ProcessInfo& proc) override {
-            bool anyKilled = false;
+            bool anySignaled = false;
+            std::vector<pid_t> remaining;
             for (uint32_t pid : proc.pids) {
-                if (kill(static_cast<pid_t>(pid), SIGTERM) == 0) {
-                    anyKilled = true;
+                if (pid <= 1) continue;
+                pid_t p = static_cast<pid_t>(pid);
+                if (kill(p, SIGTERM) == 0) {
+                    anySignaled = true;
+                    remaining.push_back(p);
                 }
             }
-            return anyKilled;
+            if (remaining.empty()) return false;
+
+            // Give processes up to 300 ms to exit cleanly before escalating to SIGKILL
+            for (int step = 0; step < 6 && !remaining.empty(); ++step) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                std::vector<pid_t> stillAlive;
+                for (pid_t p : remaining) {
+                    if (kill(p, 0) == 0) stillAlive.push_back(p);
+                }
+                remaining.swap(stillAlive);
+            }
+            for (pid_t p : remaining) {
+                kill(p, SIGKILL);
+            }
+            return anySignaled;
         }
 
     private:
@@ -217,9 +288,12 @@ namespace ZeroCore {
         long m_clockTicks = 100;
         uint64_t m_prevSysTotal = 0;
         uint64_t m_prevSysIdle = 0;
+        uint64_t m_prevDiskBusyMs = 0;
+        uint64_t m_prevNetBytes = 0;
+        uint64_t m_prevStatsMs = 0;
 
-        void CalculateSystemStats() {
-            // CPU
+        void CalculateSystemStats(uint64_t nowMs) {
+            // 1. CPU
             std::ifstream statFile("/proc/stat");
             std::string line;
             if (std::getline(statFile, line) && line.rfind("cpu ", 0) == 0) {
@@ -233,7 +307,10 @@ namespace ZeroCore {
                         uint64_t dTotal = total - m_prevSysTotal;
                         uint64_t dIdle = idleTotal - m_prevSysIdle;
                         if (dTotal >= dIdle) {
-                            m_sysStats.totalCpuPercent = std::clamp((double)(dTotal - dIdle) / (double)dTotal * 100.0, 0.0, 100.0);
+                            m_sysStats.totalCpuPercent = std::clamp(
+                                static_cast<double>(dTotal - dIdle) / static_cast<double>(dTotal) * 100.0,
+                                0.0, 100.0
+                            );
                         }
                     }
                     m_prevSysTotal = total;
@@ -241,7 +318,7 @@ namespace ZeroCore {
                 }
             }
 
-            // Memory
+            // 2. Memory
             std::ifstream memFile("/proc/meminfo");
             uint64_t memTotalKb = 0, memAvailKb = 0;
             while (std::getline(memFile, line)) {
@@ -254,10 +331,69 @@ namespace ZeroCore {
                 }
             }
             if (memTotalKb > 0) {
-                m_sysStats.totalPhysMemBytes = memTotalKb * 1024;
-                m_sysStats.usedPhysMemBytes = (memTotalKb - memAvailKb) * 1024;
-                m_sysStats.totalMemoryPercent = ((double)m_sysStats.usedPhysMemBytes / (double)m_sysStats.totalPhysMemBytes) * 100.0;
+                m_sysStats.totalPhysMemBytes = memTotalKb * 1024ULL;
+                m_sysStats.usedPhysMemBytes = (memTotalKb >= memAvailKb ? (memTotalKb - memAvailKb) : 0) * 1024ULL;
+                m_sysStats.totalMemoryPercent =
+                    (static_cast<double>(m_sysStats.usedPhysMemBytes) / static_cast<double>(m_sysStats.totalPhysMemBytes)) * 100.0;
             }
+
+            // 3. System-wide Disk active % (/proc/diskstats field 13 = ms spent doing I/O)
+            uint64_t diskBusyMs = 0;
+            std::ifstream diskFile("/proc/diskstats");
+            while (std::getline(diskFile, line)) {
+                std::stringstream ss(line);
+                uint64_t major = 0, minor = 0;
+                std::string devName;
+                if (!(ss >> major >> minor >> devName)) continue;
+                if (!IsWholeBlockDevice(devName)) continue;
+                uint64_t fields[10] = { 0 };
+                bool ok = true;
+                for (int i = 0; i < 10; ++i) {
+                    if (!(ss >> fields[i])) { ok = false; break; }
+                }
+                if (ok) diskBusyMs += fields[9];
+            }
+
+            // 4. System-wide Network utilization % (/proc/net/dev excluding loopback)
+            uint64_t totalNetBytes = 0;
+            uint64_t maxLinkBytesPerSec = 0;
+            std::ifstream netFile("/proc/net/dev");
+            while (std::getline(netFile, line)) {
+                auto colon = line.find(':');
+                if (colon == std::string::npos) continue;
+                std::string iface = line.substr(0, colon);
+                size_t first = iface.find_first_not_of(" \t");
+                if (first == std::string::npos) continue;
+                iface = iface.substr(first);
+                if (iface == "lo") continue;
+
+                std::stringstream ss(line.substr(colon + 1));
+                uint64_t rxBytes = 0, rxPkts = 0, rxErrs = 0, rxDrop = 0, rxFifo = 0, rxFrame = 0, rxComp = 0, rxMulti = 0;
+                uint64_t txBytes = 0;
+                if (ss >> rxBytes >> rxPkts >> rxErrs >> rxDrop >> rxFifo >> rxFrame >> rxComp >> rxMulti >> txBytes) {
+                    totalNetBytes += rxBytes + txBytes;
+                    maxLinkBytesPerSec += ReadNicLinkSpeedBytesPerSec(iface);
+                }
+            }
+
+            if (m_prevStatsMs != 0 && nowMs > m_prevStatsMs) {
+                double deltaMs = static_cast<double>(nowMs - m_prevStatsMs);
+                double deltaSec = deltaMs / 1000.0;
+                if (deltaSec > 0.05) {
+                    if (diskBusyMs >= m_prevDiskBusyMs) {
+                        double dBusy = static_cast<double>(diskBusyMs - m_prevDiskBusyMs);
+                        m_sysStats.totalDiskPercent = std::clamp((dBusy / deltaMs) * 100.0, 0.0, 100.0);
+                    }
+                    if (totalNetBytes >= m_prevNetBytes && maxLinkBytesPerSec > 0) {
+                        double bytesPerSec = static_cast<double>(totalNetBytes - m_prevNetBytes) / deltaSec;
+                        m_sysStats.totalNetPercent = std::clamp((bytesPerSec / static_cast<double>(maxLinkBytesPerSec)) * 100.0, 0.0, 100.0);
+                    }
+                }
+            }
+
+            m_prevDiskBusyMs = diskBusyMs;
+            m_prevNetBytes = totalNetBytes;
+            m_prevStatsMs = nowMs;
         }
     };
 

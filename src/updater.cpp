@@ -25,7 +25,7 @@
 #pragma comment(lib, "shlwapi.lib")
 
 namespace {
-    const wchar_t* CURRENT_VERSION_STR = L"0.1.1-beta";
+    const wchar_t* CURRENT_VERSION_STR = L"0.1.2-beta";
     const wchar_t* GITHUB_REPO_URL      = L"https://github.com/hamzabellouch/zero";
     const wchar_t* GITHUB_RELEASES_URL  = L"https://github.com/hamzabellouch/zero/releases";
     const wchar_t* GITHUB_API_URL       = L"https://api.github.com/repos/hamzabellouch/zero/releases/latest";
@@ -381,7 +381,7 @@ namespace {
     }
 
     std::wstring FetchExpectedSha256FromUrl(const std::wstring& url, const std::wstring& assetName) {
-        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.1.1", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.1.2", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
         if (!hInternet) return L"";
 
         DWORD timeoutMs = 8000;
@@ -392,7 +392,7 @@ namespace {
         HINTERNET hUrl = nullptr;
         for (int redirectCount = 0; redirectCount < 5; ++redirectCount) {
             hUrl = InternetOpenUrlW(hInternet, currentUrl.c_str(),
-                                    L"User-Agent: Zero-Updater/0.1.1\r\n", -1,
+                                    L"User-Agent: Zero-Updater/0.1.2\r\n", -1,
                                     INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE, 0);
             if (!hUrl) break;
 
@@ -655,7 +655,7 @@ namespace {
     }
 
     void CheckThreadProc(UpdateContext* ctx) {
-        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.1.1", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.1.2", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
         if (!hInternet) {
             ctx->releaseInfo.checkSucceeded = false;
             ctx->releaseInfo.errorMessage = L"Failed to initialize network interface.";
@@ -671,7 +671,7 @@ namespace {
         HINTERNET hUrl = InternetOpenUrlW(
             hInternet,
             GITHUB_API_URL,
-            L"User-Agent: Zero-Updater/0.1.1\r\nAccept: application/vnd.github.v3+json\r\n",
+            L"User-Agent: Zero-Updater/0.1.2\r\nAccept: application/vnd.github.v3+json\r\n",
             -1,
             flags,
             0
@@ -742,14 +742,30 @@ namespace {
 
         std::vector<AssetInfo> assets = ExtractAssets(json);
 
-        // Find best asset for Windows
-        // 1. Direct .exe
+        // Find best asset for Windows (prefer Portable .exe, avoid Setup/Installer .exe)
+        // 1. Direct Portable .exe
         for (const auto& a : assets) {
-            if (EndsWithIgnoreCase(a.name, L".exe")) {
+            if (EndsWithIgnoreCase(a.name, L".exe") &&
+                ContainsIgnoreCase(a.name, L"portable") &&
+                !ContainsIgnoreCase(a.name, L"setup") &&
+                !ContainsIgnoreCase(a.name, L"installer")) {
                 ctx->releaseInfo.downloadUrl = a.downloadUrl;
                 ctx->releaseInfo.assetName = a.name;
                 ctx->releaseInfo.expectedSha256 = NormalizeSha256Hex(a.digest);
                 break;
+            }
+        }
+        // 1b. Fallback: any non-setup/non-installer .exe
+        if (ctx->releaseInfo.downloadUrl.empty()) {
+            for (const auto& a : assets) {
+                if (EndsWithIgnoreCase(a.name, L".exe") &&
+                    !ContainsIgnoreCase(a.name, L"setup") &&
+                    !ContainsIgnoreCase(a.name, L"installer")) {
+                    ctx->releaseInfo.downloadUrl = a.downloadUrl;
+                    ctx->releaseInfo.assetName = a.name;
+                    ctx->releaseInfo.expectedSha256 = NormalizeSha256Hex(a.digest);
+                    break;
+                }
             }
         }
         // 2. Windows .zip
@@ -818,7 +834,7 @@ namespace {
         DeleteFileW(tmpFile.c_str());
         DeleteFileW(newExePath.c_str());
 
-        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.1.1", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        HINTERNET hInternet = InternetOpenW(L"Zero-Updater/0.1.2", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
         if (!hInternet) {
             {
                 std::lock_guard<std::mutex> lk(ctx->mtx);
@@ -840,7 +856,7 @@ namespace {
 
         for (int redirectCount = 0; redirectCount < 5; ++redirectCount) {
             hUrl = InternetOpenUrlW(hInternet, currentUrl.c_str(),
-                                    L"User-Agent: Zero-Updater/0.1.1\r\n", -1,
+                                    L"User-Agent: Zero-Updater/0.1.2\r\n", -1,
                                     INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0);
             if (!hUrl) break;
 

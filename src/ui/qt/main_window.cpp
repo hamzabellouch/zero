@@ -11,14 +11,21 @@
 #include <QFile>
 #include <QDir>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QDialog>
 #include <QFrame>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
+#include <QProgressBar>
 #include <QProcess>
+#include <QNetworkAccessManager>
+#include <QNetworkRequest>
+#include <QNetworkReply>
+#include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QApplication>
 #include <QGuiApplication>
 #include <QScreen>
@@ -26,12 +33,17 @@
 #include <QDateTime>
 #include <QShortcut>
 #include <QRegularExpression>
+#include <QThread>
+#include <QPointer>
+#include <QTextStream>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cwctype>
 
 namespace {
-    const char *APP_VERSION_STR = "0.1.1-beta";
+    const char *APP_VERSION_STR = "0.1.2-beta";
+    const char *APP_USER_AGENT = "Zero-Updater/0.1.2";
     const char *GITHUB_API_LATEST = "https://api.github.com/repos/hamzabellouch/zero/releases/latest";
     const char *GITHUB_RELEASES_URL = "https://github.com/hamzabellouch/zero/releases";
 
@@ -77,16 +89,6 @@ namespace {
         return "\"" + out + "\"";
     }
 
-    QString formatLeftoverType(ZeroCore::LeftoverType type) {
-        switch (type) {
-        case ZeroCore::LeftoverType::Folder:        return QObject::tr("Folder");
-        case ZeroCore::LeftoverType::File:          return QObject::tr("File");
-        case ZeroCore::LeftoverType::RegistryKey:   return QObject::tr("Registry Key");
-        case ZeroCore::LeftoverType::Configuration: return QObject::tr("Config");
-        }
-        return QObject::tr("Item");
-    }
-
     QString formatBytes(uint64_t bytes) {
         return QString::fromStdWString(ZeroCore::IProcessEngine::FormatMemory(bytes));
     }
@@ -97,6 +99,136 @@ namespace {
         QFileInfo fi(loc);
         if (fi.isDir()) return fi.absoluteFilePath();
         return fi.absolutePath();
+    }
+
+    QString normalizeSha256Hex(QString raw) {
+        raw = raw.trimmed().toLower();
+        if (raw.startsWith(QStringLiteral("sha256:"))) {
+            raw = raw.mid(7).trimmed();
+        }
+        if (raw.size() != 64) return QString();
+        for (QChar ch : raw) {
+            const bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+            if (!hex) return QString();
+        }
+        return raw;
+    }
+
+    QString parseSha256FromChecksumText(const QByteArray &data, const QString &assetName) {
+        const QString text = QString::fromUtf8(data);
+        const QStringList lines = text.split('\n');
+        QString firstValid;
+        for (QString line : lines) {
+            line = line.trimmed();
+            if (line.size() < 64) continue;
+            QString hex = normalizeSha256Hex(line.left(64));
+            if (hex.isEmpty()) continue;
+            if (firstValid.isEmpty()) firstValid = hex;
+            if (!assetName.isEmpty() && line.size() > 64 && line.mid(64).contains(assetName, Qt::CaseInsensitive)) {
+                return hex;
+            }
+        }
+        return firstValid;
+    }
+
+    QString computeFileSha256(const QString &filePath) {
+        QFile f(filePath);
+        if (!f.open(QIODevice::ReadOnly)) return QString();
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!hash.addData(&f)) return QString();
+        return QString::fromLatin1(hash.result().toHex()).toLower();
+    }
+
+    bool isValidElfBinary(const QString &filePath) {
+        QFile f(filePath);
+        if (!f.open(QIODevice::ReadOnly)) return false;
+        const QByteArray magic = f.read(4);
+        return magic.size() == 4 && magic[0] == '\x7f' && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
+    }
+
+    struct ReleaseAsset {
+        QString name;
+        QString downloadUrl;
+        QString sha256;
+    };
+
+    ReleaseAsset selectPlatformAsset(const QList<ReleaseAsset> &assets, bool isLinuxAppImage, bool &outIsInPlaceAppImage) {
+        outIsInPlaceAppImage = false;
+#if defined(Q_OS_MACOS)
+        for (const auto &a : assets) {
+            const QString lower = a.name.toLower();
+            if (lower.endsWith(QStringLiteral(".dmg")) && lower.contains(QStringLiteral("portable"))) {
+                return a;
+            }
+        }
+        for (const auto &a : assets) {
+            if (a.name.toLower().endsWith(QStringLiteral(".dmg"))) return a;
+        }
+        for (const auto &a : assets) {
+            if (a.name.toLower().endsWith(QStringLiteral(".pkg"))) return a;
+        }
+#elif defined(Q_OS_LINUX)
+        if (isLinuxAppImage) {
+            for (const auto &a : assets) {
+                const QString lower = a.name.toLower();
+                if (lower.endsWith(QStringLiteral(".appimage")) && lower.contains(QStringLiteral("portable"))) {
+                    outIsInPlaceAppImage = true;
+                    return a;
+                }
+            }
+            for (const auto &a : assets) {
+                if (a.name.toLower().endsWith(QStringLiteral(".appimage"))) {
+                    outIsInPlaceAppImage = true;
+                    return a;
+                }
+            }
+        } else {
+            for (const auto &a : assets) {
+                const QString lower = a.name.toLower();
+                if (lower.endsWith(QStringLiteral(".deb")) && lower.contains(QStringLiteral("setup"))) {
+                    return a;
+                }
+            }
+            for (const auto &a : assets) {
+                if (a.name.toLower().endsWith(QStringLiteral(".deb"))) return a;
+            }
+            for (const auto &a : assets) {
+                if (a.name.toLower().endsWith(QStringLiteral(".appimage"))) return a;
+            }
+        }
+#else
+        Q_UNUSED(assets);
+        Q_UNUSED(isLinuxAppImage);
+#endif
+        return ReleaseAsset{};
+    }
+
+    QString extractDesktopExecBinaryName(const QString &desktopFilePath) {
+        QFile f(desktopFilePath);
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return QString();
+        QTextStream ts(&f);
+        bool inDesktopEntry = false;
+        while (!ts.atEnd()) {
+            const QString line = ts.readLine().trimmed();
+            if (line.isEmpty() || line.startsWith('#')) continue;
+            if (line.startsWith('[')) {
+                inDesktopEntry = (line == QStringLiteral("[Desktop Entry]"));
+                continue;
+            }
+            if (!inDesktopEntry || !line.startsWith(QStringLiteral("Exec="))) continue;
+            QString execVal = line.mid(5).trimmed();
+            if (execVal.isEmpty()) return QString();
+            // Handle quoted executable path
+            QString first;
+            if (execVal.startsWith('"')) {
+                int end = execVal.indexOf('"', 1);
+                first = (end > 1) ? execVal.mid(1, end - 1) : execVal.mid(1);
+            } else {
+                first = execVal.section(QRegularExpression(QStringLiteral("\\s+")), 0, 0);
+            }
+            return QFileInfo(first).fileName().toLower();
+        }
+        return QString();
     }
 }
 
@@ -134,15 +266,39 @@ QString MainWindow::trText(const char *en, const char *ar, const char *fr) const
     return QString::fromUtf8(en);
 }
 
+QString MainWindow::formatLeftoverType(ZeroCore::LeftoverType type) const {
+    switch (type) {
+    case ZeroCore::LeftoverType::Folder:        return trText("Folder", "مجلد", "Dossier");
+    case ZeroCore::LeftoverType::File:          return trText("File", "ملف", "Fichier");
+    case ZeroCore::LeftoverType::RegistryKey:   return trText("Registry Key", "مفتاح سجل", "Clé de registre");
+    case ZeroCore::LeftoverType::Configuration: return trText("Config", "إعدادات", "Config");
+    }
+    return trText("Item", "عنصر", "Élément");
+}
+
 QString MainWindow::settingsIniPath() const {
+#if defined(Q_OS_WIN)
     return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("Zero.ini"));
+#else
+    QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    if (configDir.isEmpty()) {
+        configDir = QCoreApplication::applicationDirPath();
+    }
+    return QDir(configDir).filePath(QStringLiteral("Zero.ini"));
+#endif
 }
 
 void MainWindow::loadSettings() {
     m_isDarkMode = true;
     m_rowSizeMode = 0;
     m_language = AppLanguage::English;
-    const QString ini = settingsIniPath();
+    QString ini = settingsIniPath();
+#if !defined(Q_OS_WIN)
+    if (!QFileInfo::exists(ini)) {
+        const QString legacyIni = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("Zero.ini"));
+        if (QFileInfo::exists(legacyIni)) ini = legacyIni;
+    }
+#endif
     if (QFileInfo::exists(ini)) {
         QSettings s(ini, QSettings::IniFormat);
         m_isDarkMode = s.value(QStringLiteral("Settings/DarkMode"), 1).toInt() != 0;
@@ -157,6 +313,7 @@ void MainWindow::loadSettings() {
 
 void MainWindow::saveSettings() {
     const QString ini = settingsIniPath();
+    QDir().mkpath(QFileInfo(ini).absolutePath());
     QSettings s(ini, QSettings::IniFormat);
     s.setValue(QStringLiteral("Settings/DarkMode"), m_isDarkMode ? 1 : 0);
     s.setValue(QStringLiteral("Settings/RowSizeMode"), m_rowSizeMode);
@@ -192,7 +349,6 @@ void MainWindow::setLanguage(AppLanguage lang, bool persist) {
     if (m_actionExit)       m_actionExit->setText(trText("E&xit", "خروج", "&Quitter"));
 
     if (m_actionDesktop)     m_actionDesktop->setText(trText("&Desktop Apps", "تطبيقات سطح المكتب", "Applications de &bureau"));
-    if (m_actionStore)       m_actionStore->setText(trText("System / &Store Apps", "تطبيقات النظام / المتجر", "Applications Système / &Store"));
     if (m_actionProcesses)   m_actionProcesses->setText(trText("&Processes", "العمليات", "&Processus"));
     if (m_actionRefreshView) m_actionRefreshView->setText(trText("&Refresh", "تحديث", "&Actualiser"));
 
@@ -222,8 +378,7 @@ void MainWindow::setLanguage(AppLanguage lang, bool persist) {
             m_table->setHorizontalHeaderLabels({
                 trText("Program Name", "اسم البرنامج", "Nom du programme") + arrow(0),
                 trText("Size", "الحجم", "Taille") + arrow(1),
-                (m_currentMode == ViewMode::StoreApps ? trText("Version", "الإصدار", "Version")
-                                                      : trText("Version / Date", "الإصدار / التاريخ", "Version / Date")) + arrow(2)
+                trText("Version / Date", "الإصدار / التاريخ", "Version / Date") + arrow(2)
             });
         }
     }
@@ -293,7 +448,7 @@ void MainWindow::setupUi() {
 
     m_searchEdit = new QLineEdit(this);
     m_searchEdit->setObjectName(QStringLiteral("searchEdit"));
-    m_searchEdit->setPlaceholderText(tr("Type to find a program"));
+    m_searchEdit->setPlaceholderText(trText("Type to find a program", "ابحث عن برنامج...", "Rechercher un programme..."));
     m_searchEdit->setClearButtonEnabled(true);
     m_searchEdit->setFixedWidth(280);
     m_searchEdit->setFixedHeight(26);
@@ -308,52 +463,50 @@ void MainWindow::setupUi() {
     mb->setNativeMenuBar(false); // Keep unified Midnight Navy menu bar inside window on macOS & Linux
 
     // File
-    m_menuFile = mb->addMenu(tr("&File"));
-    m_actionExportHtml = m_menuFile->addAction(tr("Export to &HTML..."), this, &MainWindow::onExportHtml, QKeySequence(Qt::CTRL | Qt::Key_S));
-    m_actionExportCsv = m_menuFile->addAction(tr("Export to &CSV..."), this, &MainWindow::onExportCsv);
-    m_actionExportTxt = m_menuFile->addAction(tr("Export to &TXT..."), this, &MainWindow::onExportTxt);
+    m_menuFile = mb->addMenu(QStringLiteral("&File"));
+    m_actionExportHtml = m_menuFile->addAction(QStringLiteral("Export to &HTML..."), this, &MainWindow::onExportHtml, QKeySequence(Qt::CTRL | Qt::Key_S));
+    m_actionExportCsv = m_menuFile->addAction(QStringLiteral("Export to &CSV..."), this, &MainWindow::onExportCsv);
+    m_actionExportTxt = m_menuFile->addAction(QStringLiteral("Export to &TXT..."), this, &MainWindow::onExportTxt);
     m_menuFile->addSeparator();
-    m_actionExit = m_menuFile->addAction(tr("E&xit"), this, &QWidget::close, QKeySequence::Quit);
+    m_actionExit = m_menuFile->addAction(QStringLiteral("E&xit"), this, &QWidget::close, QKeySequence::Quit);
 
     // Action (dynamically populated depending on Apps vs Processes mode)
-    m_menuAction = mb->addMenu(tr("&Action"));
+    m_menuAction = mb->addMenu(QStringLiteral("&Action"));
     connect(m_menuAction, &QMenu::aboutToShow, this, &MainWindow::rebuildActionMenu);
 
     // View
-    m_menuView = mb->addMenu(tr("&View"));
-    m_actionDesktop = m_menuView->addAction(tr("&Desktop Apps"), this, &MainWindow::onSwitchToDesktopApps, QKeySequence(Qt::CTRL | Qt::Key_1));
+    m_menuView = mb->addMenu(QStringLiteral("&View"));
+    m_actionDesktop = m_menuView->addAction(QStringLiteral("&Desktop Apps"), this, &MainWindow::onSwitchToDesktopApps, QKeySequence(Qt::CTRL | Qt::Key_1));
     m_actionDesktop->setCheckable(true);
-    m_actionStore = m_menuView->addAction(tr("System / &Store Apps"), this, &MainWindow::onSwitchToStoreApps, QKeySequence(Qt::CTRL | Qt::Key_2));
-    m_actionStore->setCheckable(true);
-    m_actionProcesses = m_menuView->addAction(tr("&Processes"), this, &MainWindow::onSwitchToProcesses, QKeySequence(Qt::CTRL | Qt::Key_3));
+    m_actionProcesses = m_menuView->addAction(QStringLiteral("&Processes"), this, &MainWindow::onSwitchToProcesses, QKeySequence(Qt::CTRL | Qt::Key_2));
     m_actionProcesses->setCheckable(true);
     m_menuView->addSeparator();
-    m_actionRefreshView = m_menuView->addAction(tr("&Refresh"), this, &MainWindow::onRefresh, QKeySequence(Qt::CTRL | Qt::Key_R));
+    m_actionRefreshView = m_menuView->addAction(QStringLiteral("&Refresh"), this, &MainWindow::onRefresh, QKeySequence(Qt::CTRL | Qt::Key_R));
 
     // Settings
-    m_menuSettings = mb->addMenu(tr("&Settings"));
-    m_actionDark = m_menuSettings->addAction(tr("&Dark Mode"), this, [this]() {
+    m_menuSettings = mb->addMenu(QStringLiteral("&Settings"));
+    m_actionDark = m_menuSettings->addAction(QStringLiteral("&Dark Mode"), this, [this]() {
         applyDarkTheme();
         saveSettings();
     });
     m_actionDark->setCheckable(true);
-    m_actionLight = m_menuSettings->addAction(tr("&Light Mode"), this, [this]() {
+    m_actionLight = m_menuSettings->addAction(QStringLiteral("&Light Mode"), this, [this]() {
         applyLightTheme();
         saveSettings();
     });
     m_actionLight->setCheckable(true);
     m_menuSettings->addSeparator();
-    m_actionCompact = m_menuSettings->addAction(tr("&Compact Cards (Small)"), this, [this]() {
+    m_actionCompact = m_menuSettings->addAction(QStringLiteral("&Compact Cards (Small)"), this, [this]() {
         setRowSizeMode(0);
         saveSettings();
     });
     m_actionCompact->setCheckable(true);
-    m_actionNormal = m_menuSettings->addAction(tr("&Normal Cards (Medium)"), this, [this]() {
+    m_actionNormal = m_menuSettings->addAction(QStringLiteral("&Normal Cards (Medium)"), this, [this]() {
         setRowSizeMode(1);
         saveSettings();
     });
     m_actionNormal->setCheckable(true);
-    m_actionLarge = m_menuSettings->addAction(tr("&Large Cards (Expanded)"), this, [this]() {
+    m_actionLarge = m_menuSettings->addAction(QStringLiteral("&Large Cards (Expanded)"), this, [this]() {
         setRowSizeMode(2);
         saveSettings();
     });
@@ -373,10 +526,10 @@ void MainWindow::setupUi() {
     m_actionLangFr->setCheckable(true);
 
     // Help
-    m_menuHelp = mb->addMenu(tr("&Help"));
-    m_actionCheckUpdates = m_menuHelp->addAction(tr("&Check for Updates..."), this, &MainWindow::onCheckUpdates);
+    m_menuHelp = mb->addMenu(QStringLiteral("&Help"));
+    m_actionCheckUpdates = m_menuHelp->addAction(QStringLiteral("&Check for Updates..."), this, &MainWindow::onCheckUpdates);
     m_menuHelp->addSeparator();
-    m_actionAbout = m_menuHelp->addAction(tr("&About Zero..."), this, &MainWindow::onAbout);
+    m_actionAbout = m_menuHelp->addAction(QStringLiteral("&About Zero..."), this, &MainWindow::onAbout);
 
     // Ctrl+F focuses search bar
     auto *findShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_F), this);
@@ -397,34 +550,34 @@ void MainWindow::rebuildActionMenu() {
         bool hasProc = (sel >= 0 && sel < static_cast<int>(m_procs.size()));
         bool hasPath = hasProc && !m_procs[sel].fullPath.empty();
 
-        QAction *actEnd = m_menuAction->addAction(tr("&End Task\tDel"), this, &MainWindow::onEndTask);
+        QAction *actEnd = m_menuAction->addAction(trText("&End Task\tDel", "إنهاء المهمة\tDel", "&Terminer la tâche\tDel"), this, &MainWindow::onEndTask);
         actEnd->setEnabled(hasProc);
         m_menuAction->addSeparator();
-        QAction *actOpen = m_menuAction->addAction(tr("&Open File Location"), this, &MainWindow::onOpenProcessLocation);
+        QAction *actOpen = m_menuAction->addAction(trText("&Open File Location", "فتح موقع الملف", "&Ouvrir l'emplacement du fichier"), this, &MainWindow::onOpenProcessLocation);
         actOpen->setEnabled(hasPath);
-        QAction *actProps = m_menuAction->addAction(tr("&Properties"), this, &MainWindow::onShowProcessProperties);
+        QAction *actProps = m_menuAction->addAction(trText("&Properties", "الخصائص", "&Propriétés"), this, &MainWindow::onShowProcessProperties);
         actProps->setEnabled(hasPath);
-        QAction *actSearch = m_menuAction->addAction(tr("&Search Online"), this, &MainWindow::onSearchProcessOnline);
+        QAction *actSearch = m_menuAction->addAction(trText("&Search Online", "البحث عبر الإنترنت", "&Rechercher en ligne"), this, &MainWindow::onSearchProcessOnline);
         actSearch->setEnabled(hasProc);
         m_menuAction->addSeparator();
-        m_menuAction->addAction(tr("&Refresh\tCtrl+R"), this, &MainWindow::onRefresh);
+        m_menuAction->addAction(trText("&Refresh\tCtrl+R", "تحديث\tCtrl+R", "&Actualiser\tCtrl+R"), this, &MainWindow::onRefresh);
     } else {
         bool hasApp = (sel >= 0 && sel < static_cast<int>(m_apps.size()));
         bool hasFolder = hasApp && !openFolderPathForApp(m_apps[sel]).isEmpty();
 
-        QAction *actUninstall = m_menuAction->addAction(tr("&Uninstall...\tEnter"), this, &MainWindow::onUninstallSelected);
+        QAction *actUninstall = m_menuAction->addAction(trText("&Uninstall...\tEnter", "إلغاء التثبيت...\tEnter", "&Désinstaller...\tEnter"), this, &MainWindow::onUninstallSelected);
         actUninstall->setEnabled(hasApp);
-        QAction *actForce = m_menuAction->addAction(tr("&Force Removal...\tDel"), this, &MainWindow::onForceRemoveSelected);
+        QAction *actForce = m_menuAction->addAction(trText("&Force Removal...\tDel", "حذف قسري...\tDel", "&Suppression forcée...\tDel"), this, &MainWindow::onForceRemoveSelected);
         actForce->setEnabled(hasApp);
-        QAction *actLeftovers = m_menuAction->addAction(tr("Scan &Leftovers..."), this, &MainWindow::onScanLeftoversSelected);
+        QAction *actLeftovers = m_menuAction->addAction(trText("Scan &Leftovers...", "فحص البقايا...", "Analyser les &résidus..."), this, &MainWindow::onScanLeftoversSelected);
         actLeftovers->setEnabled(hasApp);
         m_menuAction->addSeparator();
-        QAction *actFolder = m_menuAction->addAction(tr("&Installation Folder"), this, &MainWindow::onOpenAppFolder);
+        QAction *actFolder = m_menuAction->addAction(trText("&Installation Folder", "مجلد التثبيت", "&Dossier d'installation"), this, &MainWindow::onOpenAppFolder);
         actFolder->setEnabled(hasFolder);
-        QAction *actSearch = m_menuAction->addAction(tr("&Search Online..."), this, &MainWindow::onSearchAppOnline);
+        QAction *actSearch = m_menuAction->addAction(trText("&Search Online...", "البحث عبر الإنترنت...", "&Rechercher en ligne..."), this, &MainWindow::onSearchAppOnline);
         actSearch->setEnabled(hasApp);
         m_menuAction->addSeparator();
-        m_menuAction->addAction(tr("&Refresh\tCtrl+R"), this, &MainWindow::onRefresh);
+        m_menuAction->addAction(trText("&Refresh\tCtrl+R", "تحديث\tCtrl+R", "&Actualiser\tCtrl+R"), this, &MainWindow::onRefresh);
     }
 }
 
@@ -553,32 +706,172 @@ int MainWindow::getSelectedIndex() const {
     return ok ? idx : row;
 }
 
-QIcon MainWindow::resolveAppIcon(const ZeroCore::AppInfo &app) const {
-    const QString iconPath = QString::fromStdWString(app.iconPath);
-    if (!iconPath.isEmpty()) {
-        if (QFileInfo::exists(iconPath)) {
-            QIcon ic(iconPath);
-            if (!ic.isNull()) return ic;
+void MainWindow::rebuildLinuxExeIconMap() {
+#if defined(Q_OS_LINUX)
+    m_linuxExeIconMap.clear();
+    for (const auto &app : m_apps) {
+        const QString icon = QString::fromStdWString(app.iconPath).trimmed();
+        if (icon.isEmpty()) continue;
+
+        const QString desktopPath = QString::fromStdWString(app.uninstallString);
+        if (!desktopPath.isEmpty()) {
+            const QString exeName = extractDesktopExecBinaryName(desktopPath);
+            if (!exeName.isEmpty() && !m_linuxExeIconMap.contains(exeName)) {
+                m_linuxExeIconMap.insert(exeName, icon);
+            }
         }
-        QIcon themed = QIcon::fromTheme(iconPath);
-        if (!themed.isNull()) return themed;
+        const QString appId = QString::fromStdString(app.id).toLower();
+        if (!appId.isEmpty() && !appId.startsWith(QStringLiteral("desktop:"))) {
+            if (!m_linuxExeIconMap.contains(appId)) m_linuxExeIconMap.insert(appId, icon);
+            int lastDot = appId.lastIndexOf('.');
+            if (lastDot >= 0 && lastDot + 1 < appId.size()) {
+                const QString tail = appId.mid(lastDot + 1);
+                if (!m_linuxExeIconMap.contains(tail)) m_linuxExeIconMap.insert(tail, icon);
+            }
+        }
+        const QString nameLower = QString::fromStdWString(app.displayName).toLower();
+        if (!nameLower.isEmpty() && !m_linuxExeIconMap.contains(nameLower)) {
+            m_linuxExeIconMap.insert(nameLower, icon);
+        }
+    }
+#endif
+}
+
+QIcon MainWindow::resolveLinuxIconName(const QString &iconName) const {
+    const QString cleaned = iconName.trimmed();
+    if (cleaned.isEmpty()) return QIcon();
+
+    auto it = m_iconCache.constFind(cleaned);
+    if (it != m_iconCache.constEnd()) return it.value();
+
+    QIcon resolved;
+    // 1. Direct filesystem path
+    if (cleaned.contains('/') && QFileInfo::exists(cleaned)) {
+        resolved = QIcon(cleaned);
+    }
+
+    // 2. Active desktop icon theme (try both raw name and extension-stripped name)
+    if (resolved.isNull()) {
+        QIcon themed = QIcon::fromTheme(cleaned);
+        if (!themed.isNull()) resolved = themed;
+    }
+    const QString stripped = QFileInfo(cleaned).completeBaseName();
+    if (resolved.isNull() && !stripped.isEmpty() && stripped != cleaned) {
+        QIcon themed = QIcon::fromTheme(stripped);
+        if (!themed.isNull()) resolved = themed;
+    }
+
+#if defined(Q_OS_LINUX)
+    // 3. Direct search across standard hicolor/pixmaps/Flatpak/Snap icon directories
+    if (resolved.isNull()) {
+        const QString home = QDir::homePath();
+        const QStringList searchRoots = {
+            QStringLiteral("/usr/share/pixmaps"),
+            QStringLiteral("/usr/share/icons/hicolor/scalable/apps"),
+            QStringLiteral("/usr/share/icons/hicolor/256x256/apps"),
+            QStringLiteral("/usr/share/icons/hicolor/128x128/apps"),
+            QStringLiteral("/usr/share/icons/hicolor/96x96/apps"),
+            QStringLiteral("/usr/share/icons/hicolor/64x64/apps"),
+            QStringLiteral("/usr/share/icons/hicolor/48x48/apps"),
+            QStringLiteral("/usr/share/icons/hicolor/32x32/apps"),
+            QStringLiteral("/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps"),
+            QStringLiteral("/var/lib/flatpak/exports/share/icons/hicolor/256x256/apps"),
+            QStringLiteral("/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps"),
+            QStringLiteral("/var/lib/flatpak/exports/share/icons/hicolor/64x64/apps"),
+            QStringLiteral("/var/lib/flatpak/exports/share/icons/hicolor/48x48/apps"),
+            home + QStringLiteral("/.local/share/flatpak/exports/share/icons/hicolor/scalable/apps"),
+            home + QStringLiteral("/.local/share/flatpak/exports/share/icons/hicolor/256x256/apps"),
+            home + QStringLiteral("/.local/share/flatpak/exports/share/icons/hicolor/128x128/apps"),
+            home + QStringLiteral("/.local/share/icons/hicolor/scalable/apps"),
+            home + QStringLiteral("/.local/share/icons/hicolor/256x256/apps"),
+            home + QStringLiteral("/.local/share/icons/hicolor/128x128/apps"),
+            home + QStringLiteral("/.local/share/icons/hicolor/64x64/apps"),
+            home + QStringLiteral("/.local/share/icons/hicolor/48x48/apps"),
+            QStringLiteral("/var/lib/snapd/desktop/icons")
+        };
+        const QStringList candidates = (QFileInfo(cleaned).suffix().isEmpty())
+            ? QStringList{ cleaned + QStringLiteral(".svg"), cleaned + QStringLiteral(".png"), cleaned + QStringLiteral(".xpm") }
+            : QStringList{ cleaned, stripped + QStringLiteral(".svg"), stripped + QStringLiteral(".png"), stripped + QStringLiteral(".xpm") };
+
+        for (const QString &dir : searchRoots) {
+            if (!QFileInfo::exists(dir)) continue;
+            for (const QString &cand : candidates) {
+                const QString full = dir + '/' + cand;
+                if (QFileInfo::exists(full)) {
+                    QIcon ic(full);
+                    if (!ic.isNull()) {
+                        resolved = ic;
+                        break;
+                    }
+                }
+            }
+            if (!resolved.isNull()) break;
+        }
+    }
+#endif
+
+    m_iconCache.insert(cleaned, resolved);
+    return resolved;
+}
+
+QIcon MainWindow::resolveAppIcon(const ZeroCore::AppInfo &app) const {
+    const QString iconPath = QString::fromStdWString(app.iconPath).trimmed();
+    if (!iconPath.isEmpty()) {
+        QIcon ic = resolveLinuxIconName(iconPath);
+        if (!ic.isNull()) return ic;
     }
 
     const QString loc = QString::fromStdWString(app.installLocation);
     if (!loc.isEmpty() && QFileInfo::exists(loc)) {
+#if defined(Q_OS_MACOS)
         static QFileIconProvider provider;
         QIcon fileIcon = provider.icon(QFileInfo(loc));
         if (!fileIcon.isNull()) return fileIcon;
+#else
+        if (!loc.endsWith(QStringLiteral(".desktop"), Qt::CaseInsensitive)) {
+            static QFileIconProvider provider;
+            QIcon fileIcon = provider.icon(QFileInfo(loc));
+            if (!fileIcon.isNull()) return fileIcon;
+        }
+#endif
     }
-    return QIcon();
+    return QIcon::fromTheme(QStringLiteral("application-x-executable"));
 }
 
 QIcon MainWindow::resolveProcessIcon(const ZeroCore::ProcessInfo &proc) const {
-    const QString iconPath = QString::fromStdWString(proc.iconPath);
+    const QString iconPath = QString::fromStdWString(proc.iconPath).trimmed();
     if (!iconPath.isEmpty() && QFileInfo::exists(iconPath)) {
-        QIcon ic(iconPath);
+#if defined(Q_OS_MACOS)
+        if (iconPath.endsWith(QStringLiteral(".app"), Qt::CaseInsensitive)) {
+            static QFileIconProvider provider;
+            QIcon bundleIcon = provider.icon(QFileInfo(iconPath));
+            if (!bundleIcon.isNull()) return bundleIcon;
+        }
+#endif
+        QIcon ic = resolveLinuxIconName(iconPath);
         if (!ic.isNull()) return ic;
     }
+
+#if defined(Q_OS_LINUX)
+    const QString exeLower = QString::fromStdWString(proc.exeName).toLower();
+    const QString nameLower = QString::fromStdWString(proc.name).toLower();
+    auto findMapped = [&](const QString &key) -> QIcon {
+        if (key.isEmpty()) return QIcon();
+        auto it = m_linuxExeIconMap.constFind(key);
+        if (it != m_linuxExeIconMap.constEnd()) {
+            return resolveLinuxIconName(it.value());
+        }
+        return QIcon();
+    };
+    QIcon mapped = findMapped(exeLower);
+    if (mapped.isNull()) mapped = findMapped(nameLower);
+    if (!mapped.isNull()) return mapped;
+
+    // Direct icon theme lookup by executable name as fallback
+    QIcon themed = resolveLinuxIconName(exeLower);
+    if (!themed.isNull()) return themed;
+#endif
+
     const QString fullPath = QString::fromStdWString(proc.fullPath);
     if (!fullPath.isEmpty() && QFileInfo::exists(fullPath)) {
         static QFileIconProvider provider;
@@ -592,30 +885,17 @@ void MainWindow::onSwitchToDesktopApps() {
     m_currentMode = ViewMode::DesktopApps;
     m_timer->stop();
     if (m_actionDesktop) m_actionDesktop->setChecked(true);
-    if (m_actionStore) m_actionStore->setChecked(false);
     if (m_actionProcesses) m_actionProcesses->setChecked(false);
-    if (m_searchEdit) m_searchEdit->setPlaceholderText(tr("Type to find a program"));
+    if (m_searchEdit) m_searchEdit->setPlaceholderText(trText("Type to find a program", "ابحث عن برنامج...", "Rechercher un programme..."));
     m_table->horizontalHeader()->setFixedHeight(36);
-    loadApps(false);
-}
-
-void MainWindow::onSwitchToStoreApps() {
-    m_currentMode = ViewMode::StoreApps;
-    m_timer->stop();
-    if (m_actionDesktop) m_actionDesktop->setChecked(false);
-    if (m_actionStore) m_actionStore->setChecked(true);
-    if (m_actionProcesses) m_actionProcesses->setChecked(false);
-    if (m_searchEdit) m_searchEdit->setPlaceholderText(tr("Type to find a package"));
-    m_table->horizontalHeader()->setFixedHeight(36);
-    loadApps(true);
+    loadApps();
 }
 
 void MainWindow::onSwitchToProcesses() {
     m_currentMode = ViewMode::Processes;
     if (m_actionDesktop) m_actionDesktop->setChecked(false);
-    if (m_actionStore) m_actionStore->setChecked(false);
     if (m_actionProcesses) m_actionProcesses->setChecked(true);
-    if (m_searchEdit) m_searchEdit->setPlaceholderText(tr("Type to find a process"));
+    if (m_searchEdit) m_searchEdit->setPlaceholderText(trText("Type to find a process", "ابحث عن عملية...", "Rechercher un processus..."));
     m_table->horizontalHeader()->setFixedHeight(42);
     loadProcesses();
     m_timer->start(1500);
@@ -700,11 +980,11 @@ void MainWindow::updateProcessHeaders() {
     const QString netPct = QString::fromStdWString(ZeroCore::IProcessEngine::FormatPercent(m_sysStats.totalNetPercent));
 
     const QStringList labels = {
-        tr("Name") + arrow(0),
-        cpuPct + QStringLiteral("\n") + tr("CPU") + arrow(1),
-        memPct + QStringLiteral("\n") + tr("Memory") + arrow(2),
-        diskPct + QStringLiteral("\n") + tr("Disk") + arrow(3),
-        netPct + QStringLiteral("\n") + tr("Network") + arrow(4)
+        trText("Name", "الاسم", "Nom") + arrow(0),
+        cpuPct + QStringLiteral("\n") + trText("CPU", "المعالج", "CPU") + arrow(1),
+        memPct + QStringLiteral("\n") + trText("Memory", "الذاكرة", "Mémoire") + arrow(2),
+        diskPct + QStringLiteral("\n") + trText("Disk", "القرص", "Disque") + arrow(3),
+        netPct + QStringLiteral("\n") + trText("Network", "الشبكة", "Réseau") + arrow(4)
     };
     bool changed = false;
     for (int i = 0; i < labels.size(); ++i) {
@@ -739,14 +1019,18 @@ void MainWindow::onHeaderClicked(int logicalIndex) {
             m_appSortAscending = true;
         }
         sortApps();
-        loadApps(m_currentMode == ViewMode::StoreApps);
+        loadApps();
         return;
     }
 
     if (logicalIndex == 1 || logicalIndex == 2) {
         QMenu menu(this);
-        QAction *actDesc = menu.addAction(logicalIndex == 1 ? tr("Sort Largest to Smallest") : tr("Sort Newest to Oldest"));
-        QAction *actAsc = menu.addAction(logicalIndex == 1 ? tr("Sort Smallest to Largest") : tr("Sort Oldest to Newest"));
+        QAction *actDesc = menu.addAction(logicalIndex == 1
+            ? trText("Sort Largest to Smallest", "ترتيب من الأكبر إلى الأصغر", "Trier du plus grand au plus petit")
+            : trText("Sort Newest to Oldest", "ترتيب من الأحدث إلى الأقدم", "Trier du plus récent au plus ancien"));
+        QAction *actAsc = menu.addAction(logicalIndex == 1
+            ? trText("Sort Smallest to Largest", "ترتيب من الأصغر إلى الأكبر", "Trier du plus petit au plus grand")
+            : trText("Sort Oldest to Newest", "ترتيب من الأقدم إلى الأحدث", "Trier du plus ancien au plus récent"));
         actDesc->setCheckable(true);
         actAsc->setCheckable(true);
         if (m_appSortColumn == logicalIndex) {
@@ -758,20 +1042,22 @@ void MainWindow::onHeaderClicked(int logicalIndex) {
             m_appSortColumn = logicalIndex;
             m_appSortAscending = false;
             sortApps();
-            loadApps(m_currentMode == ViewMode::StoreApps);
+            loadApps();
         } else if (chosen == actAsc) {
             m_appSortColumn = logicalIndex;
             m_appSortAscending = true;
             sortApps();
-            loadApps(m_currentMode == ViewMode::StoreApps);
+            loadApps();
         }
     }
 }
 
-void MainWindow::loadApps(bool store) {
+void MainWindow::loadApps() {
     if (!m_scanner) return;
-    m_apps = store ? m_scanner->EnumerateStorePackages() : m_scanner->EnumerateDesktopApps();
+    m_iconCache.clear();
+    m_apps = m_scanner->EnumerateDesktopApps();
     sortApps();
+    rebuildLinuxExeIconMap();
 
     auto arrow = [&](int col) -> QString {
         if (m_appSortColumn != col) return QString();
@@ -782,9 +1068,9 @@ void MainWindow::loadApps(bool store) {
     m_table->clear();
     m_table->setColumnCount(3);
     m_table->setHorizontalHeaderLabels({
-        tr("Program Name") + arrow(0),
-        tr("Size") + arrow(1),
-        (store ? tr("Version") : tr("Version / Date")) + arrow(2)
+        trText("Program Name", "اسم البرنامج", "Nom du programme") + arrow(0),
+        trText("Size", "الحجم", "Taille") + arrow(1),
+        trText("Version / Date", "الإصدار / التاريخ", "Version / Date") + arrow(2)
     });
     m_table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
@@ -801,7 +1087,8 @@ void MainWindow::loadApps(bool store) {
         auto *item1 = new QTableWidgetItem(QString::fromStdWString(app.sizeFormatted.empty() ? L"-" : app.sizeFormatted));
         item1->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
 
-        auto *item2 = new QTableWidgetItem(QString::fromStdWString(app.version.empty() ? app.installDate : app.version));
+        const std::wstring col2 = !app.version.empty() ? app.version : app.installDate;
+        auto *item2 = new QTableWidgetItem(QString::fromStdWString(col2.empty() ? L"-" : col2));
         item2->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
 
         m_table->setItem(static_cast<int>(i), 0, item0);
@@ -966,55 +1253,114 @@ void MainWindow::updateStatusBarText() {
     }
 
     if (m_currentMode == ViewMode::Processes) {
-        m_statusLabel->setText(tr("%1 processes (CPU: %2, Memory: %3 / %4)")
+        m_statusLabel->setText(trText(
+            "%1 processes (CPU: %2, Memory: %3 / %4)",
+            "%1 عملية (المعالج: %2، الذاكرة: %3 / %4)",
+            "%1 processus (CPU : %2, Mémoire : %3 / %4)")
             .arg(visibleCount)
             .arg(QString::fromStdWString(ZeroCore::IProcessEngine::FormatPercent(m_sysStats.totalCpuPercent)))
             .arg(QString::fromStdWString(ZeroCore::IProcessEngine::FormatMemory(m_sysStats.usedPhysMemBytes)))
             .arg(QString::fromStdWString(ZeroCore::IProcessEngine::FormatMemory(m_sysStats.totalPhysMemBytes))));
     } else if (totalBytes > 0) {
-        m_statusLabel->setText(tr("%1 programs of %2 size in total")
+        m_statusLabel->setText(trText(
+            "%1 programs of %2 size in total",
+            "%1 برنامج بإجمالي حجم %2",
+            "%1 programmes pour une taille totale de %2")
             .arg(visibleCount)
             .arg(formatBytes(totalBytes)));
     } else {
-        m_statusLabel->setText(tr("%1 programs").arg(visibleCount));
+        m_statusLabel->setText(trText(
+            "%1 programs",
+            "%1 برنامج",
+            "%1 programmes")
+            .arg(visibleCount));
     }
 }
 
 void MainWindow::onRefresh() {
     if (m_currentMode == ViewMode::Processes) loadProcesses();
-    else loadApps(m_currentMode == ViewMode::StoreApps);
+    else loadApps();
 }
 
 void MainWindow::showLeftoversDialog(const ZeroCore::AppInfo &app) {
     if (!m_cleaner) return;
 
-    std::vector<ZeroCore::LeftoverItem> items = m_cleaner->ScanLeftovers(app);
+    const QString appName = QString::fromStdWString(app.displayName);
+
+    // Run leftover scan asynchronously so the UI never freezes
+    auto scannedItems = std::make_shared<std::vector<ZeroCore::LeftoverItem>>();
+    auto scanDone = std::make_shared<std::atomic<bool>>(false);
+    ZeroCore::ILeftoverCleaner *cleanerPtr = m_cleaner.get();
+
+    QDialog progressDlg(this);
+    progressDlg.setWindowTitle(trText("Scanning Leftovers", "فحص البقايا", "Analyse des résidus"));
+    progressDlg.setFixedSize(380, 110);
+    auto *pLayout = new QVBoxLayout(&progressDlg);
+    pLayout->setContentsMargins(18, 16, 18, 16);
+    auto *pLabel = new QLabel(trText(
+        "Scanning for leftover files for %1...",
+        "جارٍ البحث عن بقايا %1...",
+        "Recherche des fichiers résiduels pour %1...").arg(appName), &progressDlg);
+    pLabel->setWordWrap(true);
+    auto *pBar = new QProgressBar(&progressDlg);
+    pBar->setRange(0, 0);
+    pLayout->addWidget(pLabel);
+    pLayout->addWidget(pBar);
+
+    QPointer<QDialog> pDlgPtr(&progressDlg);
+    QThread *worker = QThread::create([cleanerPtr, app, scannedItems, scanDone, pDlgPtr]() {
+        *scannedItems = cleanerPtr->ScanLeftovers(app);
+        scanDone->store(true);
+        if (pDlgPtr) {
+            QMetaObject::invokeMethod(pDlgPtr.data(), [pDlgPtr]() {
+                if (pDlgPtr) pDlgPtr->accept();
+            }, Qt::QueuedConnection);
+        }
+    });
+    worker->start();
+    progressDlg.exec();
+    worker->wait();
+    delete worker;
+
+    if (!scanDone->load()) return;
+    std::vector<ZeroCore::LeftoverItem> items = std::move(*scannedItems);
     if (items.empty()) {
-        QMessageBox::information(this, tr("Leftover Scan"),
-            tr("No leftover files or configuration entries were found for %1.")
-                .arg(QString::fromStdWString(app.displayName)));
+        QMessageBox::information(this,
+            trText("Leftover Scan", "فحص البقايا", "Analyse des résidus"),
+            trText("No leftover files or configuration entries were found for %1.",
+                   "لم يتم العثور على ملفات أو إعدادات متبقية لـ %1.",
+                   "Aucun fichier ou paramètre résiduel trouvé pour %1.").arg(appName));
         return;
     }
 
     QDialog dlg(this);
-    dlg.setWindowTitle(tr("Leftover Files Found - %1").arg(QString::fromStdWString(app.displayName)));
+    dlg.setWindowTitle(trText(
+        "Leftover Files Found - %1",
+        "تم العثور على بقايا - %1",
+        "Fichiers résiduels trouvés - %1").arg(appName));
     dlg.resize(780, 460);
 
     auto *layout = new QVBoxLayout(&dlg);
     layout->setContentsMargins(14, 14, 14, 14);
     layout->setSpacing(10);
 
-    auto *infoLbl = new QLabel(
-        tr("Zero found %1 leftover item(s) for %2. Review and select items to remove:")
+    auto *infoLbl = new QLabel(trText(
+        "Zero found %1 leftover item(s) for %2. Review and select items to move to Trash:",
+        "عثر Zero على %1 عنصر متبقٍ لـ %2. راجع العناصر المحددة لنقلها إلى سلة المهملات:",
+        "Zero a trouvé %1 élément(s) résiduel(s) pour %2. Sélectionnez ceux à placer dans la corbeille :")
             .arg(items.size())
-            .arg(QString::fromStdWString(app.displayName)),
+            .arg(appName),
         &dlg);
     infoLbl->setWordWrap(true);
     layout->addWidget(infoLbl);
 
     auto *list = new QTableWidget(&dlg);
     list->setColumnCount(3);
-    list->setHorizontalHeaderLabels({ tr("Type"), tr("Path"), tr("Size") });
+    list->setHorizontalHeaderLabels({
+        trText("Type", "النوع", "Type"),
+        trText("Path", "المسار", "Chemin"),
+        trText("Size", "الحجم", "Taille")
+    });
     list->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     list->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     list->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
@@ -1038,10 +1384,10 @@ void MainWindow::showLeftoversDialog(const ZeroCore::AppInfo &app) {
     layout->addWidget(list, 1);
 
     auto *btnRow = new QHBoxLayout();
-    auto *btnAll = new QPushButton(tr("Select All"), &dlg);
-    auto *btnNone = new QPushButton(tr("Deselect All"), &dlg);
-    auto *btnDelete = new QPushButton(tr("Delete Selected"), &dlg);
-    auto *btnClose = new QPushButton(tr("Close"), &dlg);
+    auto *btnAll = new QPushButton(trText("Select All", "تحديد الكل", "Tout sélectionner"), &dlg);
+    auto *btnNone = new QPushButton(trText("Deselect All", "إلغاء التحديد", "Tout désélectionner"), &dlg);
+    auto *btnDelete = new QPushButton(trText("Move to Trash", "نقل إلى السلة", "Mettre à la corbeille"), &dlg);
+    auto *btnClose = new QPushButton(trText("Close", "إغلاق", "Fermer"), &dlg);
     btnDelete->setStyleSheet(QStringLiteral("QPushButton { background: #0078D7; color: #FFFFFF; border: none; border-radius: 4px; padding: 6px 16px; font-weight: 600; } QPushButton:hover { background: #188CEB; }"));
 
     btnRow->addWidget(btnAll);
@@ -1070,23 +1416,74 @@ void MainWindow::showLeftoversDialog(const ZeroCore::AppInfo &app) {
             if (items[i].selected) checkedCount++;
         }
         if (checkedCount == 0) {
-            QMessageBox::information(&dlg, tr("Leftover Cleaner"), tr("Please select at least one item to delete."));
+            QMessageBox::information(&dlg,
+                trText("Leftover Cleaner", "منظف البقايا", "Nettoyeur de résidus"),
+                trText("Please select at least one item to remove.",
+                       "يرجى تحديد عنصر واحد على الأقل للحذف.",
+                       "Veuillez sélectionner au moins un élément."));
             return;
         }
-        if (QMessageBox::warning(&dlg, tr("Confirm Removal"),
-                tr("Permanently remove the %1 selected leftover item(s)?").arg(checkedCount),
+        if (QMessageBox::warning(&dlg,
+                trText("Confirm Removal", "تأكيد النقل", "Confirmer la suppression"),
+                trText("Move the %1 selected leftover item(s) to Trash?",
+                       "هل تريد نقل %1 عنصر محدد إلى سلة المهملات؟",
+                       "Déplacer les %1 élément(s) sélectionné(s) vers la corbeille ?").arg(checkedCount),
                 QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) {
             return;
         }
-        std::string err;
-        if (m_cleaner->CleanItems(items, err)) {
-            QMessageBox::information(&dlg, tr("Success"), tr("All selected leftover items have been removed."));
-            dlg.accept();
-        } else {
-            QMessageBox::warning(&dlg, tr("Partial Cleanup"),
-                tr("Some items could not be removed:\n%1").arg(QString::fromStdString(err)));
-            dlg.accept();
+
+        // Trash-first cleanup (safe and reversible on both Linux and macOS)
+        std::vector<ZeroCore::LeftoverItem> failedTrash;
+        QString trashErrors;
+        for (const auto &it : items) {
+            if (!it.selected) continue;
+            const QString p = QString::fromStdWString(it.path);
+            if (!QFileInfo::exists(p)) continue;
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+            if (!QFile::moveToTrash(p)) {
+                failedTrash.push_back(it);
+                trashErrors += p + QStringLiteral("\n");
+            }
+#else
+            failedTrash.push_back(it);
+            trashErrors += p + QStringLiteral("\n");
+#endif
         }
+
+        if (failedTrash.empty()) {
+            QMessageBox::information(&dlg,
+                trText("Success", "تم بنجاح", "Succès"),
+                trText("All selected leftover items were moved to Trash.",
+                       "تم نقل جميع العناصر المحددة إلى سلة المهملات.",
+                       "Tous les éléments sélectionnés ont été déplacés vers la corbeille."));
+            dlg.accept();
+            return;
+        }
+
+        if (QMessageBox::warning(&dlg,
+                trText("Trash Unavailable", "تعذر النقل للسلة", "Corbeille indisponible"),
+                trText("Could not move %1 item(s) to Trash:\n%2\nPermanently delete them instead?",
+                       "تعذّر نقل %1 عنصر إلى سلة المهملات:\n%2\nهل تريد حذفها نهائياً؟",
+                       "Impossible de placer %1 élément(s) dans la corbeille :\n%2\nLes supprimer définitivement ?")
+                    .arg(failedTrash.size()).arg(trashErrors),
+                QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
+            std::string err;
+            if (m_cleaner->CleanItems(failedTrash, err)) {
+                QMessageBox::information(&dlg,
+                    trText("Success", "تم بنجاح", "Succès"),
+                    trText("All selected leftover items have been removed.",
+                           "تم حذف جميع العناصر المحددة بنجاح.",
+                           "Tous les éléments sélectionnés ont été supprimés."));
+            } else {
+                QMessageBox::warning(&dlg,
+                    trText("Partial Cleanup", "تنظيف جزئي", "Nettoyage partiel"),
+                    trText("Some items could not be removed:\n%1",
+                           "تعذّر حذف بعض العناصر:\n%1",
+                           "Certains éléments n'ont pas pu être supprimés :\n%1")
+                        .arg(QString::fromStdString(err)));
+            }
+        }
+        dlg.accept();
     });
 
     dlg.exec();
@@ -1097,17 +1494,23 @@ void MainWindow::onUninstallSelected() {
     int idx = getSelectedIndex();
     if (idx < 0 || idx >= static_cast<int>(m_apps.size())) return;
     const auto app = m_apps[idx];
+    const QString appName = QString::fromStdWString(app.displayName);
 
-    if (QMessageBox::question(this, tr("Uninstall"),
-            tr("Run uninstaller for %1?").arg(QString::fromStdWString(app.displayName))) != QMessageBox::Yes) {
+    if (QMessageBox::question(this,
+            trText("Uninstall", "إلغاء التثبيت", "Désinstaller"),
+            trText("Run uninstaller for %1?",
+                   "هل تريد تشغيل أداة إلغاء التثبيت لـ %1؟",
+                   "Lancer la désinstallation de %1 ?").arg(appName)) != QMessageBox::Yes) {
         return;
     }
 
     std::string err;
     if (!m_scanner->LaunchUninstall(app, err)) {
-        QMessageBox::warning(this, tr("Uninstall Failed"),
-            err.empty() ? tr("Failed to uninstall %1.").arg(QString::fromStdWString(app.displayName))
-                        : QString::fromStdString(err));
+        QMessageBox::warning(this,
+            trText("Uninstall Failed", "فشل إلغاء التثبيت", "Échec de la désinstallation"),
+            err.empty()
+                ? trText("Failed to uninstall %1.", "فشل إلغاء تثبيت %1.", "Impossible de désinstaller %1.").arg(appName)
+                : QString::fromStdString(err));
         return;
     }
 
@@ -1120,9 +1523,13 @@ void MainWindow::onForceRemoveSelected() {
     int idx = getSelectedIndex();
     if (idx < 0 || idx >= static_cast<int>(m_apps.size())) return;
     const auto app = m_apps[idx];
+    const QString appName = QString::fromStdWString(app.displayName);
 
-    if (QMessageBox::warning(this, tr("Force Removal"),
-            tr("Force remove %1 and scan for leftover files?").arg(QString::fromStdWString(app.displayName)),
+    if (QMessageBox::warning(this,
+            trText("Force Removal", "حذف قسري", "Suppression forcée"),
+            trText("Force remove %1 and scan for leftover files?",
+                   "هل تريد الحذف القسري لـ %1 وفحص بقاياه؟",
+                   "Forcer la suppression de %1 et rechercher les résidus ?").arg(appName),
             QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) {
         return;
     }
@@ -1131,7 +1538,9 @@ void MainWindow::onForceRemoveSelected() {
     m_scanner->ForceRemove(app, err);
     showLeftoversDialog(app);
     if (!err.empty()) {
-        QMessageBox::warning(this, tr("Force Removal Notice"), QString::fromStdString(err));
+        QMessageBox::warning(this,
+            trText("Force Removal Notice", "تنبيه الحذف القسري", "Avis de suppression forcée"),
+            QString::fromStdString(err));
     }
     onRefresh();
 }
@@ -1170,11 +1579,18 @@ void MainWindow::onEndTask() {
     if (idx < 0 || idx >= static_cast<int>(m_procs.size())) return;
     const auto &proc = m_procs[idx];
 
-    QString msg = tr("Are you sure you want to end process '%1'").arg(QString::fromStdWString(proc.name));
-    if (proc.instanceCount > 1) msg += tr(" (%1 instances)").arg(proc.instanceCount);
-    msg += QStringLiteral("?");
+    QString msg = trText(
+        "Are you sure you want to end process '%1'",
+        "هل أنت متأكد من إنهاء العملية '%1'",
+        "Voulez-vous vraiment terminer le processus '%1'").arg(QString::fromStdWString(proc.name));
+    if (proc.instanceCount > 1) {
+        msg += trText(" (%1 instances)", " (%1 نسخة)", " (%1 instances)").arg(proc.instanceCount);
+    }
+    msg += (m_language == AppLanguage::Arabic) ? QString::fromUtf8("؟") : QStringLiteral("?");
 
-    if (QMessageBox::warning(this, tr("End Task - Zero"), msg, QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
+    if (QMessageBox::warning(this,
+            trText("End Task - Zero", "إنهاء المهمة - Zero", "Terminer la tâche - Zero"),
+            msg, QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
         m_procEngine->TerminateProcessGroup(proc);
         loadProcesses();
     }
@@ -1198,7 +1614,10 @@ void MainWindow::onShowProcessProperties() {
     QString path = QString::fromStdWString(proc.fullPath);
     QFileInfo fi(path);
 
-    QString details = tr("Name: %1\nPID: %2\nInstances: %3\nCPU: %4\nMemory: %5\nDisk: %6\nNetwork: %7")
+    QString details = trText(
+        "Name: %1\nPID: %2\nInstances: %3\nCPU: %4\nMemory: %5\nDisk: %6\nNetwork: %7",
+        "الاسم: %1\nمعرّف العملية: %2\nالنسخ: %3\nالمعالج: %4\nالذاكرة: %5\nالقرص: %6\nالشبكة: %7",
+        "Nom : %1\nPID : %2\nInstances : %3\nCPU : %4\nMémoire : %5\nDisque : %6\nRéseau : %7")
         .arg(QString::fromStdWString(proc.name))
         .arg(proc.pid)
         .arg(proc.instanceCount)
@@ -1207,14 +1626,19 @@ void MainWindow::onShowProcessProperties() {
         .arg(QString::fromStdWString(proc.diskText))
         .arg(QString::fromStdWString(proc.networkText));
     if (!path.isEmpty()) {
-        details += tr("\nPath: %1").arg(path);
+        details += trText("\nPath: %1", "\nالمسار: %1", "\nChemin : %1").arg(path);
         if (fi.exists()) {
-            details += tr("\nFile Size: %1\nModified: %2")
+            details += trText(
+                "\nFile Size: %1\nModified: %2",
+                "\nحجم الملف: %1\nتاريخ التعديل: %2",
+                "\nTaille du fichier : %1\nModifié : %2")
                 .arg(formatBytes(static_cast<uint64_t>(fi.size())))
                 .arg(fi.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
         }
     }
-    QMessageBox::information(this, tr("Process Properties"), details);
+    QMessageBox::information(this,
+        trText("Process Properties", "خصائص العملية", "Propriétés du processus"),
+        details);
 }
 
 void MainWindow::onSearchProcessOnline() {
@@ -1232,27 +1656,37 @@ void MainWindow::onExportHtml() {
     QString defaultName = (m_currentMode == ViewMode::Processes)
         ? QStringLiteral("Zero_Processes.html")
         : QStringLiteral("Zero_Programs.html");
-    QString path = QFileDialog::getSaveFileName(this, tr("Export to HTML"), defaultName, tr("HTML Files (*.html)"));
+    QString path = QFileDialog::getSaveFileName(this,
+        trText("Export to HTML", "تصدير إلى HTML", "Exporter en HTML"),
+        defaultName,
+        trText("HTML Files (*.html)", "ملفات HTML (*.html)", "Fichiers HTML (*.html)"));
     if (path.isEmpty()) return;
 
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        QMessageBox::warning(this, tr("Export Failed"), tr("Unable to write file:\n%1").arg(path));
+        QMessageBox::warning(this,
+            trText("Export Failed", "فشل التصدير", "Échec de l'export"),
+            trText("Unable to write file:\n%1", "تعذرت كتابة الملف:\n%1", "Impossible d'écrire le fichier :\n%1").arg(path));
         return;
     }
 
     QString html;
-    const QString title = (m_currentMode == ViewMode::Processes) ? tr("Running Processes") : tr("Installed Programs");
+    const QString langAttr = (m_language == AppLanguage::Arabic) ? QStringLiteral("ar' dir='rtl")
+                           : (m_language == AppLanguage::French) ? QStringLiteral("fr")
+                           : QStringLiteral("en");
+    const QString title = (m_currentMode == ViewMode::Processes)
+        ? trText("Running Processes", "العمليات قيد التشغيل", "Processus en cours")
+        : trText("Installed Programs", "البرامج المثبّتة", "Programmes installés");
     const size_t count = (m_currentMode == ViewMode::Processes) ? m_procs.size() : m_apps.size();
-    html += QStringLiteral("<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Zero - %1</title>").arg(title);
+    html += QStringLiteral("<!DOCTYPE html><html lang='%1'><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Zero - %2</title>").arg(langAttr, title);
     html += QStringLiteral("<style>body{font-family:'Segoe UI',system-ui,sans-serif;background:#141A24;color:#E2E8F0;margin:0;padding:28px;}");
     html += QStringLiteral(".card{background:#1A212D;border:1px solid #283548;border-top:3px solid #0078D7;border-radius:8px;overflow:hidden;}");
     html += QStringLiteral(".header{padding:18px 22px;background:#1A212D;border-bottom:1px solid #283548;display:flex;justify-content:space-between;align-items:center;}");
     html += QStringLiteral(".header h1{margin:0;font-size:20px;color:#E2E8F0;font-weight:600;}.header span{color:#8D9BB0;font-size:13px;}");
-    html += QStringLiteral("table{width:100%;border-collapse:collapse;}th,td{padding:10px 16px;border-bottom:1px solid #283548;text-align:left;font-size:13px;}");
+    html += QStringLiteral("table{width:100%;border-collapse:collapse;}th,td{padding:10px 16px;border-bottom:1px solid #283548;text-align:start;font-size:13px;}");
     html += QStringLiteral("th{background:#1A212D;color:#CBD5E1;font-weight:600;border-bottom:2px solid #283548;}");
     html += QStringLiteral("tbody tr:nth-child(odd){background:#141A24;}tbody tr:nth-child(even){background:#1C2433;}tbody tr:hover{background:#0078D7;color:#FFFFFF;}");
-    html += QStringLiteral("tbody tr:last-child td{border-bottom:none;}.num{text-align:right;white-space:nowrap;}</style></head><body>");
+    html += QStringLiteral("tbody tr:last-child td{border-bottom:none;}.num{text-align:end;white-space:nowrap;}</style></head><body>");
     html += QStringLiteral("<div class='card'><div class='header'><h1>Zero — %1</h1><span>%2 items</span></div><table><thead><tr>").arg(title).arg(count);
 
     if (m_currentMode == ViewMode::Processes) {
@@ -1268,28 +1702,36 @@ void MainWindow::onExportHtml() {
     } else {
         html += QStringLiteral("<th>Program Name</th><th class='num'>Size</th><th>Version / Date</th></tr></thead><tbody>");
         for (const auto &a : m_apps) {
+            const std::wstring col2 = !a.version.empty() ? a.version : a.installDate;
             html += QStringLiteral("<tr><td>%1</td><td class='num'>%2</td><td>%3</td></tr>")
                 .arg(QString::fromStdWString(a.displayName).toHtmlEscaped(),
                      QString::fromStdWString(a.sizeFormatted.empty() ? L"-" : a.sizeFormatted).toHtmlEscaped(),
-                     QString::fromStdWString(a.version.empty() ? a.installDate : a.version).toHtmlEscaped());
+                     QString::fromStdWString(col2.empty() ? L"-" : col2).toHtmlEscaped());
         }
     }
     html += QStringLiteral("</tbody></table></div></body></html>");
     file.write(html.toUtf8());
     file.close();
-    QMessageBox::information(this, tr("Export Complete"), tr("Saved HTML report to:\n%1").arg(path));
+    QMessageBox::information(this,
+        trText("Export Complete", "اكتمل التصدير", "Export terminé"),
+        trText("Saved HTML report to:\n%1", "تم حفظ تقرير HTML في:\n%1", "Rapport HTML enregistré dans :\n%1").arg(path));
 }
 
 void MainWindow::onExportCsv() {
     QString defaultName = (m_currentMode == ViewMode::Processes)
         ? QStringLiteral("Zero_Processes.csv")
         : QStringLiteral("Zero_Programs.csv");
-    QString path = QFileDialog::getSaveFileName(this, tr("Export to CSV"), defaultName, tr("CSV Files (*.csv)"));
+    QString path = QFileDialog::getSaveFileName(this,
+        trText("Export to CSV", "تصدير إلى CSV", "Exporter en CSV"),
+        defaultName,
+        trText("CSV Files (*.csv)", "ملفات CSV (*.csv)", "Fichiers CSV (*.csv)"));
     if (path.isEmpty()) return;
 
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        QMessageBox::warning(this, tr("Export Failed"), tr("Unable to write file:\n%1").arg(path));
+        QMessageBox::warning(this,
+            trText("Export Failed", "فشل التصدير", "Échec de l'export"),
+            trText("Unable to write file:\n%1", "تعذرت كتابة الملف:\n%1", "Impossible d'écrire le fichier :\n%1").arg(path));
         return;
     }
 
@@ -1307,27 +1749,35 @@ void MainWindow::onExportCsv() {
     } else {
         csv += QStringLiteral("Program Name,Size,Version / Date\n");
         for (const auto &a : m_apps) {
+            const std::wstring col2 = !a.version.empty() ? a.version : a.installDate;
             csv += QStringLiteral("%1,%2,%3\n")
                 .arg(formatCsvField(QString::fromStdWString(a.displayName)),
                      formatCsvField(QString::fromStdWString(a.sizeFormatted.empty() ? L"-" : a.sizeFormatted)),
-                     formatCsvField(QString::fromStdWString(a.version.empty() ? a.installDate : a.version)));
+                     formatCsvField(QString::fromStdWString(col2.empty() ? L"-" : col2)));
         }
     }
     file.write(csv.toUtf8());
     file.close();
-    QMessageBox::information(this, tr("Export Complete"), tr("Saved CSV report to:\n%1").arg(path));
+    QMessageBox::information(this,
+        trText("Export Complete", "اكتمل التصدير", "Export terminé"),
+        trText("Saved CSV report to:\n%1", "تم حفظ تقرير CSV في:\n%1", "Rapport CSV enregistré dans :\n%1").arg(path));
 }
 
 void MainWindow::onExportTxt() {
     QString defaultName = (m_currentMode == ViewMode::Processes)
         ? QStringLiteral("Zero_Processes.txt")
         : QStringLiteral("Zero_Programs.txt");
-    QString path = QFileDialog::getSaveFileName(this, tr("Export to TXT"), defaultName, tr("Text Files (*.txt)"));
+    QString path = QFileDialog::getSaveFileName(this,
+        trText("Export to TXT", "تصدير إلى TXT", "Exporter en TXT"),
+        defaultName,
+        trText("Text Files (*.txt)", "ملفات نصية (*.txt)", "Fichiers texte (*.txt)"));
     if (path.isEmpty()) return;
 
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        QMessageBox::warning(this, tr("Export Failed"), tr("Unable to write file:\n%1").arg(path));
+        QMessageBox::warning(this,
+            trText("Export Failed", "فشل التصدير", "Échec de l'export"),
+            trText("Unable to write file:\n%1", "تعذرت كتابة الملف:\n%1", "Impossible d'écrire le fichier :\n%1").arg(path));
         return;
     }
 
@@ -1363,52 +1813,404 @@ void MainWindow::onExportTxt() {
     }
     file.write(txt.toUtf8());
     file.close();
-    QMessageBox::information(this, tr("Export Complete"), tr("Saved TXT report to:\n%1").arg(path));
+    QMessageBox::information(this,
+        trText("Export Complete", "اكتمل التصدير", "Export terminé"),
+        trText("Saved TXT report to:\n%1", "تم حفظ تقرير TXT في:\n%1", "Rapport TXT enregistré dans :\n%1").arg(path));
 }
 
 void MainWindow::onCheckUpdates() {
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QProcess proc;
-    proc.start(QStringLiteral("curl"), QStringList()
-        << QStringLiteral("-fsSL")
-        << QStringLiteral("--max-time") << QStringLiteral("8")
-        << QStringLiteral("-H") << QStringLiteral("User-Agent: Zero-Updater/0.1.1")
-        << QString::fromLatin1(GITHUB_API_LATEST));
+    QDialog dlg(this);
+    dlg.setWindowTitle(trText("Check for Updates", "التحقق من التحديثات", "Vérifier les mises à jour"));
+    dlg.setFixedSize(480, 235);
 
-    bool ok = proc.waitForFinished(10000) && proc.exitCode() == 0;
-    QApplication::restoreOverrideCursor();
+    const QString bg      = m_isDarkMode ? QStringLiteral("#141A24") : QStringLiteral("#FFFFFF");
+    const QString cardBg  = m_isDarkMode ? QStringLiteral("#1A212D") : QStringLiteral("#F2F4F7");
+    const QString border  = m_isDarkMode ? QStringLiteral("#283548") : QStringLiteral("#DADDE2");
+    const QString txt     = m_isDarkMode ? QStringLiteral("#E2E8F0") : QStringLiteral("#202020");
+    const QString muted   = m_isDarkMode ? QStringLiteral("#8D9BB0") : QStringLiteral("#737373");
+    const QString secBg   = m_isDarkMode ? QStringLiteral("#222C3D") : QStringLiteral("#F2F4F7");
 
-    if (!ok) {
-        if (QMessageBox::question(this, tr("Check for Updates"),
-                tr("Unable to check GitHub automatically. Open the releases page in your browser?"),
-                QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
-            QDesktopServices::openUrl(QUrl(QString::fromLatin1(GITHUB_RELEASES_URL)));
+    dlg.setStyleSheet(QStringLiteral(
+        "QDialog { background: %1; }"
+        "QFrame#updCard { background: %2; border: 1px solid %3; border-radius: 8px; }"
+        "QLabel#updTitle { color: %4; font-size: 16px; font-weight: 700; }"
+        "QLabel#updSub { color: %5; font-size: 12px; }"
+        "QLabel#updBody { color: %4; font-size: 13px; }"
+        "QProgressBar { background: %1; border: 1px solid %3; border-radius: 5px; height: 10px; text-align: center; }"
+        "QProgressBar::chunk { background: #0078D7; border-radius: 4px; }"
+        "QPushButton#btnPrimary { background: #0078D7; color: #FFFFFF; border: 1px solid #2896FF; border-radius: 15px; padding: 6px 18px; font-weight: 700; }"
+        "QPushButton#btnPrimary:hover { background: #188CEB; }"
+        "QPushButton#btnSecondary { background: %6; color: %4; border: 1px solid %3; border-radius: 15px; padding: 6px 16px; }"
+        "QPushButton#btnSecondary:hover { border-color: #0078D7; }"
+    ).arg(bg, cardBg, border, txt, muted, secBg));
+
+    auto *vbox = new QVBoxLayout(&dlg);
+    vbox->setContentsMargins(18, 18, 18, 18);
+    vbox->setSpacing(12);
+
+    auto *card = new QFrame(&dlg);
+    card->setObjectName(QStringLiteral("updCard"));
+    auto *cardLayout = new QVBoxLayout(card);
+    cardLayout->setContentsMargins(16, 14, 16, 14);
+    cardLayout->setSpacing(8);
+
+    auto *titleLbl = new QLabel(trText("Checking for updates...", "جارٍ التحقق من التحديثات...", "Vérification des mises à jour..."), card);
+    titleLbl->setObjectName(QStringLiteral("updTitle"));
+    auto *subLbl = new QLabel(trText("Current version: %1", "الإصدار الحالي: %1", "Version actuelle : %1")
+        .arg(QString::fromLatin1(APP_VERSION_STR)), card);
+    subLbl->setObjectName(QStringLiteral("updSub"));
+    auto *bodyLbl = new QLabel(trText("Connecting to GitHub...", "جارٍ الاتصال بـ GitHub...", "Connexion à GitHub..."), card);
+    bodyLbl->setObjectName(QStringLiteral("updBody"));
+    bodyLbl->setWordWrap(true);
+    auto *bar = new QProgressBar(card);
+    bar->setRange(0, 0);
+    bar->setTextVisible(false);
+
+    cardLayout->addWidget(titleLbl);
+    cardLayout->addWidget(subLbl);
+    cardLayout->addWidget(bodyLbl);
+    cardLayout->addWidget(bar);
+    cardLayout->addStretch(1);
+    vbox->addWidget(card, 1);
+
+    auto *btnRow = new QHBoxLayout();
+    btnRow->addStretch(1);
+    auto *btnPrimary = new QPushButton(&dlg);
+    btnPrimary->setObjectName(QStringLiteral("btnPrimary"));
+    btnPrimary->setVisible(false);
+    auto *btnReleases = new QPushButton(trText("Open Releases", "فتح الإصدارات", "Ouvrir les versions"), &dlg);
+    btnReleases->setObjectName(QStringLiteral("btnSecondary"));
+    btnReleases->setVisible(false);
+    auto *btnCancel = new QPushButton(trText("Cancel", "إلغاء", "Annuler"), &dlg);
+    btnCancel->setObjectName(QStringLiteral("btnSecondary"));
+
+    btnRow->addWidget(btnReleases);
+    btnRow->addWidget(btnPrimary);
+    btnRow->addWidget(btnCancel);
+    vbox->addLayout(btnRow);
+
+    QNetworkAccessManager nam;
+    QPointer<QNetworkReply> activeReply;
+    QString releasePageUrl = QString::fromLatin1(GITHUB_RELEASES_URL);
+    QString checksumAssetUrl;
+    ReleaseAsset chosenAsset;
+    bool isInPlaceAppImage = false;
+    const QString appImagePath = qEnvironmentVariable("APPIMAGE");
+    const bool runningAsAppImage = !appImagePath.isEmpty() && QFileInfo::exists(appImagePath);
+
+    auto abortActiveReply = [&]() {
+        if (activeReply) {
+            QNetworkReply *r = activeReply.data();
+            activeReply.clear();
+            r->abort();
+            r->deleteLater();
         }
-        return;
-    }
+    };
 
-    QJsonDocument doc = QJsonDocument::fromJson(proc.readAllStandardOutput());
-    if (!doc.isObject()) {
-        QMessageBox::information(this, tr("Check for Updates"), tr("No releases found yet on GitHub."));
-        return;
-    }
+    connect(btnReleases, &QPushButton::clicked, &dlg, [&]() {
+        QDesktopServices::openUrl(QUrl(releasePageUrl));
+    });
+    connect(btnCancel, &QPushButton::clicked, &dlg, [&]() {
+        abortActiveReply();
+        dlg.reject();
+    });
+    connect(&dlg, &QDialog::finished, &dlg, [&]() {
+        abortActiveReply();
+    });
 
-    QJsonObject obj = doc.object();
-    QString tag = obj.value(QStringLiteral("tag_name")).toString();
-    QString htmlUrl = obj.value(QStringLiteral("html_url")).toString();
-    if (htmlUrl.isEmpty()) htmlUrl = QString::fromLatin1(GITHUB_RELEASES_URL);
-
-    if (isRemoteNewer(parseVersion(tag), parseVersion(QString::fromLatin1(APP_VERSION_STR)))) {
-        if (QMessageBox::information(this, tr("Update Available"),
-                tr("A new version of Zero is available: %1 (current: %2).\nOpen the release page to download it?")
-                    .arg(tag, QString::fromLatin1(APP_VERSION_STR)),
-                QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
-            QDesktopServices::openUrl(QUrl(htmlUrl));
+    auto startDownload = [&](const QString &expectedSha256) {
+        if (chosenAsset.downloadUrl.isEmpty()) {
+            QDesktopServices::openUrl(QUrl(releasePageUrl));
+            dlg.accept();
+            return;
         }
-    } else {
-        QMessageBox::information(this, tr("Up to Date"),
-            tr("You are using the latest version of Zero (%1).").arg(QString::fromLatin1(APP_VERSION_STR)));
-    }
+
+        const QString destPath = isInPlaceAppImage
+            ? (appImagePath + QStringLiteral(".download.tmp"))
+            : QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation).isEmpty()
+                   ? QDir::homePath()
+                   : QStandardPaths::writableLocation(QStandardPaths::DownloadLocation))
+                .filePath(chosenAsset.name);
+
+        QDir().mkpath(QFileInfo(destPath).absolutePath());
+        QFile::remove(destPath);
+        auto outFile = std::make_shared<QFile>(destPath);
+        if (!outFile->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            titleLbl->setText(trText("Update Failed", "فشل التحديث", "Échec de la mise à jour"));
+            bodyLbl->setText(trText("Unable to write update file:\n%1", "تعذرت كتابة ملف التحديث:\n%1", "Impossible d'écrire le fichier :\n%1").arg(destPath));
+            bar->setVisible(false);
+            btnPrimary->setVisible(false);
+            btnReleases->setVisible(true);
+            btnCancel->setText(trText("Close", "إغلاق", "Fermer"));
+            return;
+        }
+
+        btnPrimary->setVisible(false);
+        btnReleases->setVisible(false);
+        btnCancel->setText(trText("Cancel", "إلغاء", "Annuler"));
+        titleLbl->setText(trText("Downloading update...", "جارٍ تنزيل التحديث...", "Téléchargement de la mise à jour..."));
+        bodyLbl->setText(chosenAsset.name);
+        bar->setVisible(true);
+        bar->setRange(0, 100);
+        bar->setValue(0);
+
+        QNetworkRequest dlReq(QUrl(chosenAsset.downloadUrl));
+        dlReq.setRawHeader("User-Agent", APP_USER_AGENT);
+        dlReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+
+        QNetworkReply *dlReply = nam.get(dlReq);
+        activeReply = dlReply;
+
+        connect(dlReply, &QNetworkReply::readyRead, &dlg, [dlReply, outFile]() {
+            outFile->write(dlReply->readAll());
+        });
+        connect(dlReply, &QNetworkReply::downloadProgress, &dlg, [bar, bodyLbl, chosenAsset](qint64 recvd, qint64 total) {
+            if (total > 0) {
+                bar->setRange(0, 100);
+                bar->setValue(static_cast<int>((recvd * 100) / total));
+                bodyLbl->setText(QStringLiteral("%1 (%2 / %3)")
+                    .arg(chosenAsset.name,
+                         formatBytes(static_cast<uint64_t>(recvd)),
+                         formatBytes(static_cast<uint64_t>(total))));
+            } else {
+                bar->setRange(0, 0);
+                bodyLbl->setText(QStringLiteral("%1 (%2)").arg(chosenAsset.name, formatBytes(static_cast<uint64_t>(recvd))));
+            }
+        });
+        connect(dlReply, &QNetworkReply::finished, &dlg, [&, dlReply, outFile, destPath, expectedSha256]() {
+            if (activeReply.data() == dlReply) activeReply.clear();
+            const bool netErr = (dlReply->error() != QNetworkReply::NoError);
+            const QString errStr = dlReply->errorString();
+            outFile->write(dlReply->readAll());
+            outFile->close();
+            dlReply->deleteLater();
+
+            if (netErr) {
+                QFile::remove(destPath);
+                if (!dlg.isVisible()) return;
+                titleLbl->setText(trText("Download Failed", "فشل التنزيل", "Échec du téléchargement"));
+                bodyLbl->setText(errStr);
+                bar->setVisible(false);
+                btnReleases->setVisible(true);
+                btnCancel->setText(trText("Close", "إغلاق", "Fermer"));
+                return;
+            }
+
+            // SHA-256 verification when digest or checksum asset is provided
+            if (!expectedSha256.isEmpty()) {
+                const QString actual = computeFileSha256(destPath);
+                if (actual.isEmpty() || actual != expectedSha256) {
+                    QFile::remove(destPath);
+                    titleLbl->setText(trText("Verification Failed", "فشل التحقق", "Échec de la vérification"));
+                    bodyLbl->setText(trText("Update failed SHA-256 integrity verification.",
+                                            "فشل التحقق من سلامة ملف التحديث عبر SHA-256.",
+                                            "La vérification d'intégrité SHA-256 a échoué."));
+                    bar->setVisible(false);
+                    btnReleases->setVisible(true);
+                    btnCancel->setText(trText("Close", "إغلاق", "Fermer"));
+                    return;
+                }
+            }
+
+            if (isInPlaceAppImage) {
+                if (!isValidElfBinary(destPath)) {
+                    QFile::remove(destPath);
+                    titleLbl->setText(trText("Invalid Update File", "ملف تحديث غير صالح", "Fichier de mise à jour invalide"));
+                    bodyLbl->setText(trText("Downloaded file is not a valid Linux executable.",
+                                            "الملف الذي تم تنزيله ليس ملف Linux تنفيذياً صالحاً.",
+                                            "Le fichier téléchargé n'est pas un exécutable Linux valide."));
+                    bar->setVisible(false);
+                    btnReleases->setVisible(true);
+                    btnCancel->setText(trText("Close", "إغلاق", "Fermer"));
+                    return;
+                }
+
+                QFile::setPermissions(destPath,
+                    QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+                    QFileDevice::ReadGroup | QFileDevice::ExeGroup |
+                    QFileDevice::ReadOther | QFileDevice::ExeOther);
+
+                const QString backupPath = appImagePath + QStringLiteral(".old");
+                QFile::remove(backupPath);
+                if (!QFile::rename(appImagePath, backupPath)) {
+                    QFile::remove(destPath);
+                    titleLbl->setText(trText("Update Failed", "فشل التحديث", "Échec de la mise à jour"));
+                    bodyLbl->setText(trText("Could not replace the running AppImage. Check write permissions.",
+                                            "تعذّر استبدال ملف AppImage. تحقق من صلاحيات الكتابة.",
+                                            "Impossible de remplacer l'AppImage. Vérifiez les permissions."));
+                    bar->setVisible(false);
+                    btnReleases->setVisible(true);
+                    btnCancel->setText(trText("Close", "إغلاق", "Fermer"));
+                    return;
+                }
+                if (!QFile::rename(destPath, appImagePath)) {
+                    QFile::rename(backupPath, appImagePath);
+                    QFile::remove(destPath);
+                    titleLbl->setText(trText("Update Failed", "فشل التحديث", "Échec de la mise à jour"));
+                    bodyLbl->setText(trText("Failed to finalize AppImage replacement.",
+                                            "فشل إكمال استبدال ملف AppImage.",
+                                            "Échec du remplacement final de l'AppImage."));
+                    bar->setVisible(false);
+                    btnReleases->setVisible(true);
+                    btnCancel->setText(trText("Close", "إغلاق", "Fermer"));
+                    return;
+                }
+                QFile::remove(backupPath);
+
+                // Relaunch updated AppImage
+                QProcess::startDetached(appImagePath, QStringList());
+                dlg.accept();
+                qApp->quit();
+                return;
+            }
+
+            // macOS DMG or Linux DEB: reveal/open downloaded installer package
+            bar->setVisible(false);
+            titleLbl->setText(trText("Download Complete", "اكتمل التنزيل", "Téléchargement terminé"));
+            bodyLbl->setText(trText("Saved update to:\n%1", "تم حفظ التحديث في:\n%1", "Mise à jour enregistrée dans :\n%1").arg(destPath));
+            btnCancel->setText(trText("Close", "إغلاق", "Fermer"));
+            QDesktopServices::openUrl(QUrl::fromLocalFile(destPath));
+        });
+    };
+
+    auto beginDownloadWithOptionalChecksum = [&]() {
+        if (!chosenAsset.sha256.isEmpty() || checksumAssetUrl.isEmpty()) {
+            startDownload(chosenAsset.sha256);
+            return;
+        }
+        QNetworkRequest chkReq(QUrl(checksumAssetUrl));
+        chkReq.setRawHeader("User-Agent", APP_USER_AGENT);
+        chkReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        QNetworkReply *chkReply = nam.get(chkReq);
+        activeReply = chkReply;
+        connect(chkReply, &QNetworkReply::finished, &dlg, [&, chkReply]() {
+            if (activeReply.data() == chkReply) activeReply.clear();
+            QString sha;
+            if (chkReply->error() == QNetworkReply::NoError) {
+                sha = parseSha256FromChecksumText(chkReply->readAll(), chosenAsset.name);
+            }
+            chkReply->deleteLater();
+            startDownload(sha);
+        });
+    };
+
+    // Initial async GitHub API request (no external curl dependency!)
+    QNetworkRequest req(QUrl(QString::fromLatin1(GITHUB_API_LATEST)));
+    req.setRawHeader("User-Agent", APP_USER_AGENT);
+    req.setRawHeader("Accept", "application/vnd.github.v3+json");
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+
+    QNetworkReply *reply = nam.get(req);
+    activeReply = reply;
+
+    connect(reply, &QNetworkReply::finished, &dlg, [&, reply]() {
+        if (activeReply.data() == reply) activeReply.clear();
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QNetworkReply::NetworkError err = reply->error();
+        const QString errStr = reply->errorString();
+        const QByteArray payload = reply->readAll();
+        reply->deleteLater();
+
+        if (!dlg.isVisible()) return;
+        bar->setVisible(false);
+
+        if (httpStatus == 404) {
+            titleLbl->setText(trText("Up to Date", "محدّث", "À jour"));
+            bodyLbl->setText(trText("You are using the latest version of Zero (%1).",
+                                    "أنت تستخدم أحدث إصدار من Zero (%1).",
+                                    "Vous utilisez la dernière version de Zero (%1).")
+                                .arg(QString::fromLatin1(APP_VERSION_STR)));
+            btnCancel->setText(trText("OK", "موافق", "OK"));
+            return;
+        }
+
+        if (err != QNetworkReply::NoError) {
+            titleLbl->setText(trText("Update Check Failed", "تعذّر التحقق من التحديثات", "Échec de la vérification"));
+            bodyLbl->setText(trText("Unable to connect to GitHub (%1).",
+                                    "تعذّر الاتصال بـ GitHub (%1).",
+                                    "Impossible de se connecter à GitHub (%1).").arg(errStr));
+            btnReleases->setVisible(true);
+            btnCancel->setText(trText("Close", "إغلاق", "Fermer"));
+            return;
+        }
+
+        QJsonDocument doc = QJsonDocument::fromJson(payload);
+        if (!doc.isObject()) {
+            titleLbl->setText(trText("Up to Date", "محدّث", "À jour"));
+            bodyLbl->setText(trText("No releases found yet on GitHub.",
+                                    "لا توجد إصدارات منشورة بعد على GitHub.",
+                                    "Aucune version publiée sur GitHub pour le moment."));
+            btnCancel->setText(trText("OK", "موافق", "OK"));
+            return;
+        }
+
+        QJsonObject obj = doc.object();
+        const QString tag = obj.value(QStringLiteral("tag_name")).toString();
+        const QString htmlUrl = obj.value(QStringLiteral("html_url")).toString();
+        if (!htmlUrl.isEmpty()) releasePageUrl = htmlUrl;
+
+        if (!isRemoteNewer(parseVersion(tag), parseVersion(QString::fromLatin1(APP_VERSION_STR)))) {
+            titleLbl->setText(trText("Up to Date", "محدّث", "À jour"));
+            bodyLbl->setText(trText("You are using the latest version of Zero (%1).",
+                                    "أنت تستخدم أحدث إصدار من Zero (%1).",
+                                    "Vous utilisez la dernière version de Zero (%1).")
+                                .arg(QString::fromLatin1(APP_VERSION_STR)));
+            btnCancel->setText(trText("OK", "موافق", "OK"));
+            return;
+        }
+
+        QList<ReleaseAsset> assets;
+        const QJsonArray arr = obj.value(QStringLiteral("assets")).toArray();
+        for (const QJsonValue &v : arr) {
+            if (!v.isObject()) continue;
+            const QJsonObject ao = v.toObject();
+            ReleaseAsset a;
+            a.name = ao.value(QStringLiteral("name")).toString();
+            a.downloadUrl = ao.value(QStringLiteral("browser_download_url")).toString();
+            a.sha256 = normalizeSha256Hex(ao.value(QStringLiteral("digest")).toString());
+            if (!a.name.isEmpty() && !a.downloadUrl.isEmpty()) {
+                assets.push_back(a);
+            }
+        }
+
+        chosenAsset = selectPlatformAsset(assets, runningAsAppImage, isInPlaceAppImage);
+        if (!chosenAsset.name.isEmpty()) {
+            const QString exactChk = chosenAsset.name + QStringLiteral(".sha256");
+            for (const auto &a : assets) {
+                if (a.name.compare(exactChk, Qt::CaseInsensitive) == 0) {
+                    checksumAssetUrl = a.downloadUrl;
+                    break;
+                }
+            }
+            if (checksumAssetUrl.isEmpty()) {
+                for (const auto &a : assets) {
+                    if (a.name.endsWith(QStringLiteral(".sha256"), Qt::CaseInsensitive) ||
+                        a.name.compare(QStringLiteral("SHA256SUMS.txt"), Qt::CaseInsensitive) == 0 ||
+                        a.name.compare(QStringLiteral("checksums.txt"), Qt::CaseInsensitive) == 0) {
+                        checksumAssetUrl = a.downloadUrl;
+                        break;
+                    }
+                }
+            }
+        }
+
+        titleLbl->setText(trText("Update Available", "يتوفر تحديث جديد", "Mise à jour disponible"));
+        bodyLbl->setText(trText("A new version of Zero is available: %1",
+                                "يتوفر إصدار جديد من Zero: %1",
+                                "Une nouvelle version de Zero est disponible : %1").arg(tag));
+        btnReleases->setVisible(true);
+        btnCancel->setText(trText("Later", "لاحقاً", "Plus tard"));
+
+        if (!chosenAsset.downloadUrl.isEmpty()) {
+            btnPrimary->setText(isInPlaceAppImage
+                ? trText("Update In-Place", "تحديث مباشر", "Mettre à jour")
+                : trText("Download", "تنزيل", "Télécharger"));
+            btnPrimary->setVisible(true);
+            connect(btnPrimary, &QPushButton::clicked, &dlg, beginDownloadWithOptionalChecksum);
+        }
+    });
+
+    dlg.exec();
 }
 
 void MainWindow::onAbout() {
@@ -1597,34 +2399,34 @@ void MainWindow::onContextMenu(const QPoint &pos) {
         bool hasProc = (sel >= 0 && sel < static_cast<int>(m_procs.size()));
         bool hasPath = hasProc && !m_procs[sel].fullPath.empty();
 
-        QAction *actEnd = menu.addAction(tr("&End Task\tDel"), this, &MainWindow::onEndTask);
+        QAction *actEnd = menu.addAction(trText("&End Task\tDel", "إنهاء المهمة\tDel", "&Terminer la tâche\tDel"), this, &MainWindow::onEndTask);
         actEnd->setEnabled(hasProc);
         menu.addSeparator();
-        QAction *actOpen = menu.addAction(tr("&Open File Location"), this, &MainWindow::onOpenProcessLocation);
+        QAction *actOpen = menu.addAction(trText("&Open File Location", "فتح موقع الملف", "&Ouvrir l'emplacement du fichier"), this, &MainWindow::onOpenProcessLocation);
         actOpen->setEnabled(hasPath);
-        QAction *actProps = menu.addAction(tr("&Properties"), this, &MainWindow::onShowProcessProperties);
+        QAction *actProps = menu.addAction(trText("&Properties", "الخصائص", "&Propriétés"), this, &MainWindow::onShowProcessProperties);
         actProps->setEnabled(hasPath);
-        QAction *actSearch = menu.addAction(tr("&Search Online"), this, &MainWindow::onSearchProcessOnline);
+        QAction *actSearch = menu.addAction(trText("&Search Online", "البحث عبر الإنترنت", "&Rechercher en ligne"), this, &MainWindow::onSearchProcessOnline);
         actSearch->setEnabled(hasProc);
         menu.addSeparator();
-        menu.addAction(tr("&Refresh\tCtrl+R"), this, &MainWindow::onRefresh);
+        menu.addAction(trText("&Refresh\tCtrl+R", "تحديث\tCtrl+R", "&Actualiser\tCtrl+R"), this, &MainWindow::onRefresh);
     } else {
         bool hasApp = (sel >= 0 && sel < static_cast<int>(m_apps.size()));
         bool hasFolder = hasApp && !openFolderPathForApp(m_apps[sel]).isEmpty();
 
-        QAction *actUninstall = menu.addAction(tr("&Uninstall...\tEnter"), this, &MainWindow::onUninstallSelected);
+        QAction *actUninstall = menu.addAction(trText("&Uninstall...\tEnter", "إلغاء التثبيت...\tEnter", "&Désinstaller...\tEnter"), this, &MainWindow::onUninstallSelected);
         actUninstall->setEnabled(hasApp);
-        QAction *actForce = menu.addAction(tr("&Force Removal...\tDel"), this, &MainWindow::onForceRemoveSelected);
+        QAction *actForce = menu.addAction(trText("&Force Removal...\tDel", "حذف قسري...\tDel", "&Suppression forcée...\tDel"), this, &MainWindow::onForceRemoveSelected);
         actForce->setEnabled(hasApp);
-        QAction *actLeftovers = menu.addAction(tr("Scan &Leftovers..."), this, &MainWindow::onScanLeftoversSelected);
+        QAction *actLeftovers = menu.addAction(trText("Scan &Leftovers...", "فحص البقايا...", "Analyser les &résidus..."), this, &MainWindow::onScanLeftoversSelected);
         actLeftovers->setEnabled(hasApp);
         menu.addSeparator();
-        QAction *actFolder = menu.addAction(tr("&Installation Folder"), this, &MainWindow::onOpenAppFolder);
+        QAction *actFolder = menu.addAction(trText("&Installation Folder", "مجلد التثبيت", "&Dossier d'installation"), this, &MainWindow::onOpenAppFolder);
         actFolder->setEnabled(hasFolder);
-        QAction *actSearch = menu.addAction(tr("&Search Online..."), this, &MainWindow::onSearchAppOnline);
+        QAction *actSearch = menu.addAction(trText("&Search Online...", "البحث عبر الإنترنت...", "&Rechercher en ligne..."), this, &MainWindow::onSearchAppOnline);
         actSearch->setEnabled(hasApp);
         menu.addSeparator();
-        menu.addAction(tr("&Refresh\tCtrl+R"), this, &MainWindow::onRefresh);
+        menu.addAction(trText("&Refresh\tCtrl+R", "تحديث\tCtrl+R", "&Actualiser\tCtrl+R"), this, &MainWindow::onRefresh);
     }
 
     menu.exec(m_table->viewport()->mapToGlobal(pos));

@@ -19,22 +19,98 @@ namespace ZeroCore {
 
     inline std::wstring Utf8ToWstring(const std::string& str) {
         if (str.empty()) return L"";
-        std::vector<wchar_t> buf(str.size() + 1);
-        size_t outLen = mbstowcs(buf.data(), str.c_str(), str.size());
-        if (outLen != (size_t)-1) {
-            return std::wstring(buf.data(), outLen);
+        std::wstring out;
+        out.reserve(str.size());
+        size_t i = 0;
+        const size_t n = str.size();
+        while (i < n) {
+            uint32_t cp = 0;
+            unsigned char c = static_cast<unsigned char>(str[i]);
+            if (c < 0x80) {
+                cp = c;
+                ++i;
+            } else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+                unsigned char c1 = static_cast<unsigned char>(str[i + 1]);
+                if ((c1 & 0xC0) == 0x80) {
+                    cp = ((c & 0x1F) << 6) | (c1 & 0x3F);
+                    i += 2;
+                } else {
+                    cp = 0xFFFD;
+                    ++i;
+                }
+            } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+                unsigned char c1 = static_cast<unsigned char>(str[i + 1]);
+                unsigned char c2 = static_cast<unsigned char>(str[i + 2]);
+                if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+                    cp = ((c & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F);
+                    i += 3;
+                } else {
+                    cp = 0xFFFD;
+                    ++i;
+                }
+            } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+                unsigned char c1 = static_cast<unsigned char>(str[i + 1]);
+                unsigned char c2 = static_cast<unsigned char>(str[i + 2]);
+                unsigned char c3 = static_cast<unsigned char>(str[i + 3]);
+                if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+                    cp = ((c & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+                    i += 4;
+                } else {
+                    cp = 0xFFFD;
+                    ++i;
+                }
+            } else {
+                cp = 0xFFFD;
+                ++i;
+            }
+#if WCHAR_MAX <= 0xFFFF
+            if (cp <= 0xFFFF) {
+                out.push_back(static_cast<wchar_t>(cp));
+            } else {
+                cp -= 0x10000;
+                out.push_back(static_cast<wchar_t>(0xD800 | (cp >> 10)));
+                out.push_back(static_cast<wchar_t>(0xDC00 | (cp & 0x3FF)));
+            }
+#else
+            out.push_back(static_cast<wchar_t>(cp));
+#endif
         }
-        return std::wstring(str.begin(), str.end());
+        return out;
     }
 
     inline std::string WstringToUtf8(const std::wstring& wstr) {
         if (wstr.empty()) return "";
-        std::vector<char> buf(wstr.size() * 4 + 1);
-        size_t outLen = wcstombs(buf.data(), wstr.c_str(), buf.size());
-        if (outLen != (size_t)-1) {
-            return std::string(buf.data(), outLen);
+        std::string out;
+        out.reserve(wstr.size() * 2);
+        const size_t n = wstr.size();
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t cp = static_cast<uint32_t>(wstr[i]);
+#if WCHAR_MAX <= 0xFFFF
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n) {
+                uint32_t lo = static_cast<uint32_t>(wstr[i + 1]);
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    ++i;
+                }
+            }
+#endif
+            if (cp < 0x80) {
+                out.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800) {
+                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else if (cp < 0x10000) {
+                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else {
+                out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
         }
-        return std::string(wstr.begin(), wstr.end());
+        return out;
     }
 
     enum class OSType {

@@ -1,5 +1,8 @@
 name: Build Zero Cross-Platform
 
+env:
+  VERSION: 0.1.2-beta
+
 on:
   push:
     branches: [ main, master ]
@@ -9,7 +12,7 @@ on:
 
 jobs:
   build-windows:
-    name: Windows Standalone Portable (Win32)
+    name: Windows (Portable & Setup)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -44,15 +47,83 @@ jobs:
             if (Test-Path $certPath) { Remove-Item -Force $certPath }
           }
 
-      - name: Upload Windows Binary
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and
+              -not (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup." }
+          }
+
+      - name: Build Windows Setup Installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after installing Inno Setup."
+          }
+          $numVer = ($env:VERSION -split '-')[0] + ".0"
+          & $iscc "/DMyAppVersion=$($env:VERSION)" "/DMyAppNumericVersion=$numVer" "installer\windows\Zero.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+      - name: Sign Windows Setup Installer (Optional)
+        env:
+          WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_PASSWORD)) {
+            Write-Host "No Windows code-signing secrets configured; skipping Authenticode signing."
+            exit 0
+          }
+          $certPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_BASE64))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if (-not $signtool) {
+              throw "signtool.exe not found in Windows SDK."
+            }
+            $setupExe = "build/Zero-v$($env:VERSION)-Windows-Setup.exe"
+            & $signtool.FullName sign /f $certPath /p $env:WINDOWS_SIGN_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $setupExe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+          } finally {
+            if (Test-Path $certPath) { Remove-Item -Force $certPath }
+          }
+
+      - name: Rename Windows Portable Binary
+        shell: pwsh
+        run: |
+          Move-Item -Force bin/Zero.exe "bin/Zero-v$($env:VERSION)-Windows-Portable.exe"
+          Get-Item "bin/Zero-v$($env:VERSION)-Windows-Portable.exe", "build/Zero-v$($env:VERSION)-Windows-Setup.exe" | Select-Object Name, Length
+
+      - name: Upload Windows Portable Binary
         uses: actions/upload-artifact@v7
         with:
-          name: Zero-Windows-Portable
-          path: bin/Zero.exe
+          path: bin/Zero-v${{ env.VERSION }}-Windows-Portable.exe
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Windows Setup Installer
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/Zero-v${{ env.VERSION }}-Windows-Setup.exe
+          archive: false
           if-no-files-found: error
 
   build-linux:
-    name: Linux Portable (AppImage)
+    name: Linux (Portable & Setup)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -79,25 +150,40 @@ jobs:
           export QMAKE="$(command -v qmake6 || command -v qmake)"
           export APPIMAGE_EXTRACT_AND_RUN=1
           export NO_STRIP=1
-          export VERSION="0.1.1-beta"
           "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage" \
             --appdir AppDir \
             --desktop-file AppDir/usr/share/applications/zero.desktop \
             --icon-file AppDir/usr/share/icons/hicolor/512x512/apps/zero.png \
             --plugin qt \
             --output appimage
-          mv Zero*.AppImage build/Zero.AppImage
-          ls -lh build/Zero.AppImage
+          mv Zero*.AppImage "build/Zero-v${VERSION}-Linux-Portable.AppImage"
+          ls -lh "build/Zero-v${VERSION}-Linux-Portable.AppImage"
 
-      - name: Upload Linux Package
+      - name: Build Linux Setup Package (DEB)
+        run: |
+          cd build
+          rm -f *.deb
+          cpack -G DEB -D CPACK_DEBIAN_PACKAGE_VERSION="${VERSION}"
+          deb_file=$(ls -1 *.deb | head -n 1)
+          mv "$deb_file" "Zero-v${VERSION}-Linux-Setup.deb"
+          ls -lh "Zero-v${VERSION}-Linux-Setup.deb"
+
+      - name: Upload Linux Portable Binary
         uses: actions/upload-artifact@v7
         with:
-          name: Zero-Linux-Portable
-          path: build/Zero.AppImage
+          path: build/Zero-v${{ env.VERSION }}-Linux-Portable.AppImage
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Linux Setup Package
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/Zero-v${{ env.VERSION }}-Linux-Setup.deb
+          archive: false
           if-no-files-found: error
 
   build-macos:
-    name: macOS Portable (DMG)
+    name: macOS (Portable & Setup)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -136,13 +222,38 @@ jobs:
           mkdir -p dmg_stage
           cp -R build/Zero.app dmg_stage/
           ln -s /Applications dmg_stage/Applications
-          hdiutil create -volname "Zero" -srcfolder dmg_stage -ov -format UDZO build/Zero.dmg
+          hdiutil create -volname "Zero" -srcfolder dmg_stage -ov -format UDZO "build/Zero-v${VERSION}-macOS-Portable.dmg"
           rm -rf dmg_stage
-          ls -lh build/Zero.dmg
+          ls -lh "build/Zero-v${VERSION}-macOS-Portable.dmg"
 
-      - name: Upload macOS Artifact
+      - name: Build macOS Setup Package (PKG)
+        run: |
+          VERSION_NUMERIC="${VERSION%%-*}"
+          rm -rf pkg_stage build/component.plist
+          mkdir -p pkg_stage
+          ditto build/Zero.app pkg_stage/Zero.app
+          pkgbuild --analyze --root pkg_stage build/component.plist
+          /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" build/component.plist
+          pkgbuild \
+            --root pkg_stage \
+            --component-plist build/component.plist \
+            --identifier com.zero.uninstaller \
+            --version "${VERSION_NUMERIC}" \
+            --install-location /Applications \
+            "build/Zero-v${VERSION}-macOS-Setup.pkg"
+          rm -rf pkg_stage build/component.plist
+          ls -lh "build/Zero-v${VERSION}-macOS-Setup.pkg"
+
+      - name: Upload macOS Portable Binary
         uses: actions/upload-artifact@v7
         with:
-          name: Zero-macOS-Portable
-          path: build/Zero.dmg
+          path: build/Zero-v${{ env.VERSION }}-macOS-Portable.dmg
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload macOS Setup Package
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/Zero-v${{ env.VERSION }}-macOS-Setup.pkg
+          archive: false
           if-no-files-found: error
