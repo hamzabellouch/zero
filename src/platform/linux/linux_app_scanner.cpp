@@ -10,8 +10,12 @@
 #include <unordered_set>
 #include <cstdlib>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <ctime>
+#include <thread>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/types.h>
@@ -99,7 +103,11 @@ namespace ZeroCore {
                 _exit(127);
             }
             int status = 0;
-            if (waitpid(pid, &status, 0) < 0) return false;
+            pid_t ret;
+            do {
+                ret = waitpid(pid, &status, 0);
+            } while (ret < 0 && errno == EINTR);
+            if (ret < 0) return false;
             return WIFEXITED(status) && WEXITSTATUS(status) == 0;
         }
 
@@ -450,7 +458,85 @@ namespace ZeroCore {
             return packages;
         }
 
-        bool LaunchUninstall(const AppInfo& app, std::string& errorMsg) override {
+        bool IsGenericProcessName(const std::string& lower) {
+            static const std::unordered_set<std::string> kGeneric = {
+                "sh", "bash", "zsh", "dash", "fish", "python", "python3",
+                "perl", "ruby", "node", "nodejs", "java", "env", "zero",
+                "systemd", "init", "gnome-shell", "plasmashell", "xorg", "wayland"
+            };
+            return kGeneric.count(lower) > 0;
+        }
+
+        void TerminateMatchingAppProcesses(const AppInfo& app) {
+            const std::string lowerId = ToLowerAscii(app.id);
+            const bool isSnap = (app.type == AppType::Sandboxed && app.publisher == L"Snap");
+            const std::string snapPrefix = "/snap/" + app.id + "/";
+            const pid_t selfPid = getpid();
+
+            std::error_code ec;
+            if (!fs::exists("/proc", ec)) return;
+
+            std::vector<pid_t> targets;
+            for (fs::directory_iterator it("/proc", fs::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                const std::string dirName = it->path().filename().string();
+                if (dirName.empty() || !std::all_of(dirName.begin(), dirName.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                    continue;
+                }
+                pid_t pid = static_cast<pid_t>(std::strtol(dirName.c_str(), nullptr, 10));
+                if (pid <= 1 || pid == selfPid) continue;
+
+                std::error_code linkEc;
+                fs::path exePath = fs::read_symlink(it->path() / "exe", linkEc);
+                if (linkEc) continue;
+
+                const std::string exeStr = exePath.string();
+                const std::string exeBase = ToLowerAscii(exePath.filename().string());
+                bool match = false;
+
+                if (isSnap && !app.id.empty()) {
+                    if (exeStr.rfind(snapPrefix, 0) == 0) match = true;
+                } else if (!lowerId.empty() && lowerId.size() >= 4 && !IsGenericProcessName(lowerId)) {
+                    if (exeBase == lowerId) match = true;
+                }
+                if (match) targets.push_back(pid);
+            }
+
+            if (targets.empty()) return;
+            for (pid_t p : targets) kill(p, SIGTERM);
+            for (int step = 0; step < 10; ++step) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                bool anyAlive = false;
+                for (pid_t p : targets) {
+                    if (kill(p, 0) == 0) { anyAlive = true; break; }
+                }
+                if (!anyAlive) return;
+            }
+            for (pid_t p : targets) {
+                if (kill(p, 0) == 0) kill(p, SIGKILL);
+            }
+        }
+
+        enum class LinuxPkgBackend { None, Apt, Dnf, Pacman };
+
+        LinuxPkgBackend DetectPackageBackend(const std::string& pkgId) {
+            std::error_code ec;
+            if (fs::exists("/usr/bin/dpkg-query", ec) && RunArgs({"dpkg-query", "-W", pkgId})) {
+                if (fs::exists("/usr/bin/apt-get", ec)) return LinuxPkgBackend::Apt;
+            }
+            if (fs::exists("/usr/bin/rpm", ec) && RunArgs({"rpm", "-q", pkgId})) {
+                if (fs::exists("/usr/bin/dnf", ec)) return LinuxPkgBackend::Dnf;
+            }
+            if (fs::exists("/usr/bin/pacman", ec) && RunArgs({"pacman", "-Q", pkgId})) {
+                return LinuxPkgBackend::Pacman;
+            }
+            if (fs::exists("/usr/bin/apt-get", ec)) return LinuxPkgBackend::Apt;
+            if (fs::exists("/usr/bin/dnf", ec)) return LinuxPkgBackend::Dnf;
+            if (fs::exists("/usr/bin/pacman", ec)) return LinuxPkgBackend::Pacman;
+            return LinuxPkgBackend::None;
+        }
+
+        bool UninstallInternal(const AppInfo& app, bool forceMode, std::string& errorMsg) {
             if (app.id.empty() || app.id.rfind("desktop:", 0) == 0) {
                 errorMsg = "Could not determine the system package for this desktop entry.";
                 return false;
@@ -462,36 +548,53 @@ namespace ZeroCore {
 
             if (app.type == AppType::Sandboxed) {
                 if (app.publisher == L"Flatpak") {
+                    if (forceMode) {
+                        RunArgs({"flatpak", "kill", app.id});
+                        if (RunArgs({"flatpak", "uninstall", "-y", "--delete-data", app.id})) return true;
+                    }
                     if (RunArgs({"flatpak", "uninstall", "-y", app.id})) return true;
                     errorMsg = "Failed to uninstall Flatpak package '" + app.id + "'.";
                     return false;
                 }
                 if (app.publisher == L"Snap") {
-                    if (RunArgs({"pkexec", "snap", "remove", app.id})) return true;
+                    if (forceMode) {
+                        TerminateMatchingAppProcesses(app);
+                        if (RunArgs({"pkexec", "snap", "remove", "--purge", app.id})) return true;
+                    } else {
+                        if (RunArgs({"pkexec", "snap", "remove", app.id})) return true;
+                    }
                     errorMsg = "Failed to remove Snap package '" + app.id + "'.";
                     return false;
                 }
             }
 
-            std::error_code ec;
-            if (fs::exists("/usr/bin/apt-get", ec)) {
-                if (RunArgs({"pkexec", "apt-get", "remove", "-y", app.id})) return true;
-                errorMsg = "apt-get failed to remove package '" + app.id + "'.";
-                return false;
+            if (forceMode) {
+                TerminateMatchingAppProcesses(app);
             }
-            if (fs::exists("/usr/bin/dnf", ec)) {
-                if (RunArgs({"pkexec", "dnf", "remove", "-y", app.id})) return true;
-                errorMsg = "dnf failed to remove package '" + app.id + "'.";
-                return false;
-            }
-            if (fs::exists("/usr/bin/pacman", ec)) {
-                if (RunArgs({"pkexec", "pacman", "-R", "--noconfirm", app.id})) return true;
-                errorMsg = "pacman failed to remove package '" + app.id + "'.";
-                return false;
+
+            switch (DetectPackageBackend(app.id)) {
+                case LinuxPkgBackend::Apt:
+                    if (RunArgs({"pkexec", "apt-get", forceMode ? "purge" : "remove", "-y", app.id})) return true;
+                    errorMsg = "apt-get failed to remove package '" + app.id + "'.";
+                    return false;
+                case LinuxPkgBackend::Dnf:
+                    if (RunArgs({"pkexec", "dnf", "remove", "-y", app.id})) return true;
+                    errorMsg = "dnf failed to remove package '" + app.id + "'.";
+                    return false;
+                case LinuxPkgBackend::Pacman:
+                    if (RunArgs({"pkexec", "pacman", "-R", "--noconfirm", app.id})) return true;
+                    errorMsg = "pacman failed to remove package '" + app.id + "'.";
+                    return false;
+                case LinuxPkgBackend::None:
+                    break;
             }
 
             errorMsg = "No supported package manager (apt/dnf/pacman) was found.";
             return false;
+        }
+
+        bool LaunchUninstall(const AppInfo& app, std::string& errorMsg) override {
+            return UninstallInternal(app, false, errorMsg);
         }
 
         bool ForceRemove(const AppInfo& app, std::string& errorMsg) override {
@@ -508,7 +611,7 @@ namespace ZeroCore {
                 errorMsg = "Unmapped system desktop entry (" + StripDesktopPrefix(app.id) + ") cannot be force-removed automatically.";
                 return false;
             }
-            return LaunchUninstall(app, errorMsg);
+            return UninstallInternal(app, true, errorMsg);
         }
 
     private:

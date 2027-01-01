@@ -67,6 +67,32 @@ namespace {
         L"client", L"server", L"suite", L"pro", L"plus", L"installer",
         L"setup", L"update", L"manager", L"studio", L"desktop", L"helper"
     };
+
+    const std::unordered_set<std::wstring>& GetProtectedNameSet() {
+        static const std::unordered_set<std::wstring> s(G_PROTECTED_NAMES.begin(), G_PROTECTED_NAMES.end());
+        return s;
+    }
+
+    const std::unordered_set<std::wstring>& GetSharedVendorSet() {
+        static const std::unordered_set<std::wstring> s(G_SHARED_VENDOR_ROOTS.begin(), G_SHARED_VENDOR_ROOTS.end());
+        return s;
+    }
+
+    const std::unordered_set<std::wstring>& GetStopWordSet() {
+        static const std::unordered_set<std::wstring> s(G_STOP_WORDS.begin(), G_STOP_WORDS.end());
+        return s;
+    }
+
+    const std::wstring& GetCachedUserProfileLower() {
+        static const std::wstring cached = []() {
+            wchar_t userProfile[MAX_PATH] = { 0 };
+            if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) > 0) {
+                return ToLower(userProfile);
+            }
+            return std::wstring();
+        }();
+        return cached;
+    }
 }
 
 bool Cleaner::IsSafeToScanOrDelete(const std::wstring& pathOrName) {
@@ -82,44 +108,25 @@ bool Cleaner::IsSafeToScanOrDelete(const std::wstring& pathOrName) {
         return false;
     }
 
-    // 2. Prohibit protected names directly
-    for (const auto& item : G_PROTECTED_NAMES) {
-        if (lower == item) {
-            return false;
-        }
-    }
-
-    for (const auto& vendor : G_SHARED_VENDOR_ROOTS) {
-        if (lower == vendor) {
-            return false;
-        }
+    // 2. Prohibit protected names and shared vendor roots directly (O(1) lookup)
+    const auto& protectedSet = GetProtectedNameSet();
+    const auto& vendorSet = GetSharedVendorSet();
+    if (protectedSet.count(lower) > 0 || vendorSet.count(lower) > 0) {
+        return false;
     }
 
     // 3. Prohibit UserProfile root (e.g. C:\Users\<Username>)
-    wchar_t userProfile[MAX_PATH] = { 0 };
-    if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) > 0) {
-        if (_wcsicmp(lower.c_str(), ToLower(userProfile).c_str()) == 0) {
-            return false;
-        }
+    const std::wstring& userProfile = GetCachedUserProfileLower();
+    if (!userProfile.empty() && lower == userProfile) {
+        return false;
     }
 
-    // 4. Check path hierarchy components
-    try {
-        fs::path p(pathOrName);
-        std::wstring filename = ToLower(p.filename().wstring());
-
-        for (const auto& item : G_PROTECTED_NAMES) {
-            if (filename == item) {
-                return false;
-            }
-        }
-
-        for (const auto& vendor : G_SHARED_VENDOR_ROOTS) {
-            if (filename == vendor) {
-                return false;
-            }
-        }
-    } catch (...) {}
+    // 4. Check final path component
+    size_t lastSep = lower.find_last_of(L"\\/");
+    std::wstring filename = (lastSep != std::wstring::npos) ? lower.substr(lastSep + 1) : lower;
+    if (protectedSet.count(filename) > 0 || vendorSet.count(filename) > 0) {
+        return false;
+    }
 
     return true;
 }
@@ -127,16 +134,14 @@ bool Cleaner::IsSafeToScanOrDelete(const std::wstring& pathOrName) {
 std::wstring Cleaner::NormalizeForSearch(const std::wstring& input) {
     std::wstring s = input;
 
-    // Safely remove version patterns following spaces or 'v': e.g. " 3.0.18" or " v2.1"
-    std::wregex rxVersion(L"(?:\\s+v?\\d+(?:\\.\\d+)*\\b)", std::regex_constants::icase);
+    // Compiled once for fast repeated normalization during deep scans
+    static const std::wregex rxVersion(L"(?:\\s+v?\\d+(?:\\.\\d+)*\\b)", std::regex_constants::icase);
     s = std::regex_replace(s, rxVersion, L"");
 
-    // Remove architecture tags like (x64), (x86), 64-bit, 32-bit
-    std::wregex rxArch(L"\\s*\\((?:x64|x86|32-bit|64-bit|win32|win64)\\)", std::regex_constants::icase);
+    static const std::wregex rxArch(L"\\s*\\((?:x64|x86|32-bit|64-bit|win32|win64)\\)", std::regex_constants::icase);
     s = std::regex_replace(s, rxArch, L"");
 
-    // Remove corporate suffixes from publishers
-    std::wregex rxCorp(L"\\s*(LLC|Inc\\.?|Corporation|Corp\\.?|GmbH|Co\\.?|Ltd\\.?|Technologies|Software)\\s*$", std::regex_constants::icase);
+    static const std::wregex rxCorp(L"\\s*(LLC|Inc\\.?|Corporation|Corp\\.?|GmbH|Co\\.?|Ltd\\.?|Technologies|Software)\\s*$", std::regex_constants::icase);
     s = std::regex_replace(s, rxCorp, L"");
 
     Trim(s);
@@ -435,7 +440,76 @@ void Cleaner::ScanFileSystem(const std::vector<std::wstring>& keywords,
                                 results.push_back(item);
                                 addedPaths.insert(ToLower(subPath));
                             }
+                        } else if (isSharedVendor) {
+                            // Inspect Level 3 inside shared vendor roots (e.g. Vendor\Suite\App)
+                            std::error_code l3Ec;
+                            for (fs::directory_iterator l3It(subEntry.path(), fs::directory_options::skip_permission_denied, l3Ec), l3End;
+                                 !l3Ec && l3It != l3End; l3It.increment(l3Ec)) {
+                                if (cancelToken && cancelToken->load()) return;
+                                std::error_code l3EntryEc;
+                                if (!l3It->is_directory(l3EntryEc)) continue;
+                                std::wstring l3Name = l3It->path().filename().wstring();
+                                if (ContainsSiblingExclusion(l3Name, siblingExclusions)) continue;
+                                if (MatchFolderName(l3Name, keywords)) {
+                                    std::wstring l3Path = l3It->path().wstring();
+                                    if (IsSafeToScanOrDelete(l3Path) && addedPaths.find(ToLower(l3Path)) == addedPaths.end()) {
+                                        LeftoverItem item;
+                                        item.type = LeftoverType::Folder;
+                                        item.displayType = L"Program Subfolder";
+                                        item.fullPath = l3Path;
+                                        item.sizeBytes = CalculateFolderSize(l3Path);
+                                        item.selected = true;
+                                        results.push_back(item);
+                                        addedPaths.insert(ToLower(l3Path));
+                                    }
+                                }
+                            }
                         }
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+
+    // 3. Scan Start Menu and Startup folders for orphaned shortcuts (.lnk)
+    std::vector<std::pair<REFKNOWNFOLDERID, std::wstring>> shortcutRoots = {
+        { FOLDERID_Programs,       L"Start Menu Shortcut" },
+        { FOLDERID_CommonPrograms, L"Start Menu Shortcut" },
+        { FOLDERID_Startup,        L"Startup Shortcut" },
+        { FOLDERID_CommonStartup,  L"Startup Shortcut" }
+    };
+    for (const auto& sc : shortcutRoots) {
+        if (cancelToken && cancelToken->load()) return;
+        PWSTR scPathPtr = nullptr;
+        if (FAILED(SHGetKnownFolderPath(sc.first, 0, nullptr, &scPathPtr))) continue;
+        std::wstring scRoot = scPathPtr;
+        CoTaskMemFree(scPathPtr);
+
+        std::error_code ec;
+        if (!fs::exists(scRoot, ec) || !fs::is_directory(scRoot, ec)) continue;
+        try {
+            for (fs::recursive_directory_iterator it(scRoot, fs::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                if (cancelToken && cancelToken->load()) return;
+                if (it.depth() > 2) { it.disable_recursion_pending(); continue; }
+                std::error_code entryEc;
+                if (!it->is_regular_file(entryEc)) continue;
+                std::wstring ext = ToLower(it->path().extension().wstring());
+                if (ext != L".lnk") continue;
+                std::wstring stem = it->path().stem().wstring();
+                if (ContainsSiblingExclusion(stem, siblingExclusions)) continue;
+                if (MatchFolderName(stem, keywords)) {
+                    std::wstring fullPath = it->path().wstring();
+                    if (IsSafeToScanOrDelete(fullPath) && addedPaths.find(ToLower(fullPath)) == addedPaths.end()) {
+                        LeftoverItem item;
+                        item.type = LeftoverType::File;
+                        item.displayType = sc.second;
+                        item.fullPath = fullPath;
+                        uint64_t fsz = it->file_size(entryEc);
+                        item.sizeBytes = entryEc ? 0 : fsz;
+                        item.selected = true;
+                        results.push_back(item);
+                        addedPaths.insert(ToLower(fullPath));
                     }
                 }
             }
@@ -565,6 +639,41 @@ void Cleaner::ScanRegistry(const std::vector<std::wstring>& keywords,
                                     results.push_back(item);
                                     addedKeys.insert(ToLower(childDisplay));
                                 }
+                            } else if (isSharedVendor) {
+                                // Check Level 3 under shared vendor registry keys (e.g. Software\Vendor\Suite\App)
+                                HKEY hL3Parent = nullptr;
+                                if (RegOpenKeyExW(hSubKey, childStr.c_str(), 0, KEY_READ | node.samDesired, &hL3Parent) == ERROR_SUCCESS) {
+                                    DWORD l3Index = 0;
+                                    wchar_t l3Name[256];
+                                    DWORD l3Len = sizeof(l3Name) / sizeof(l3Name[0]);
+                                    while (RegEnumKeyExW(hL3Parent, l3Index++, l3Name, &l3Len, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+                                        if (cancelToken && cancelToken->load()) {
+                                            RegCloseKey(hL3Parent);
+                                            RegCloseKey(hSubKey);
+                                            RegCloseKey(hKey);
+                                            return;
+                                        }
+                                        std::wstring l3Str = l3Name;
+                                        if (!ContainsSiblingExclusion(l3Str, siblingExclusions) && MatchFolderName(l3Str, keywords)) {
+                                            std::wstring l3Rel = node.subPath + L"\\" + subKeyStr + L"\\" + childStr + L"\\" + l3Str;
+                                            std::wstring l3Disp = node.rootName + L"\\" + l3Rel;
+                                            if (addedKeys.find(ToLower(l3Disp)) == addedKeys.end()) {
+                                                LeftoverItem item;
+                                                item.type = LeftoverType::RegistryKey;
+                                                item.displayType = L"Registry Subkey";
+                                                item.fullPath = l3Disp;
+                                                item.regRoot = node.root;
+                                                item.regSubKey = l3Rel;
+                                                item.regSam = node.samDesired;
+                                                item.selected = true;
+                                                results.push_back(item);
+                                                addedKeys.insert(ToLower(l3Disp));
+                                            }
+                                        }
+                                        l3Len = sizeof(l3Name) / sizeof(l3Name[0]);
+                                    }
+                                    RegCloseKey(hL3Parent);
+                                }
                             }
                             childKeyLen = sizeof(childKeyName) / sizeof(childKeyName[0]);
                         }
@@ -601,6 +710,58 @@ void Cleaner::ScanRegistry(const std::vector<std::wstring>& keywords,
                 results.push_back(item);
                 addedKeys.insert(ToLower(fullDisplay));
             }
+        }
+    }
+
+    // Check autostart Run registry values referencing the app's installLocation
+    std::wstring lowerInstallLoc = ToLower(app.installLocation);
+    while (!lowerInstallLoc.empty() && (lowerInstallLoc.back() == L'\\' || lowerInstallLoc.back() == L'/')) {
+        lowerInstallLoc.pop_back();
+    }
+    if (lowerInstallLoc.size() >= 6) {
+        std::vector<RegNode> runNodes = {
+            { HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0 },
+            { HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", KEY_WOW64_64KEY },
+            { HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", KEY_WOW64_32KEY }
+        };
+        for (const auto& rn : runNodes) {
+            if (cancelToken && cancelToken->load()) return;
+            HKEY hRun = nullptr;
+            if (RegOpenKeyExW(rn.root, rn.subPath.c_str(), 0, KEY_READ | rn.samDesired, &hRun) != ERROR_SUCCESS) {
+                continue;
+            }
+            DWORD valIdx = 0;
+            wchar_t valName[512];
+            DWORD valNameLen = sizeof(valName) / sizeof(valName[0]);
+            DWORD valType = 0;
+            wchar_t valData[2048];
+            DWORD valDataBytes = sizeof(valData);
+            while (RegEnumValueW(hRun, valIdx++, valName, &valNameLen, nullptr, &valType,
+                                 reinterpret_cast<LPBYTE>(valData), &valDataBytes) == ERROR_SUCCESS) {
+                if ((valType == REG_SZ || valType == REG_EXPAND_SZ) && valDataBytes >= sizeof(wchar_t)) {
+                    valData[std::min<size_t>(valDataBytes / sizeof(wchar_t), 2047)] = L'\0';
+                    std::wstring lowerData = ToLower(valData);
+                    if (lowerData.find(lowerInstallLoc) != std::wstring::npos) {
+                        std::wstring disp = rn.rootName + L"\\" + rn.subPath + L"\\" + valName;
+                        if (addedKeys.find(ToLower(disp)) == addedKeys.end()) {
+                            LeftoverItem item;
+                            item.type = LeftoverType::RegistryValue;
+                            item.displayType = L"Startup Registry Value";
+                            item.fullPath = disp;
+                            item.regRoot = rn.root;
+                            item.regSubKey = rn.subPath;
+                            item.regSam = rn.samDesired;
+                            item.regValueName = valName;
+                            item.selected = true;
+                            results.push_back(item);
+                            addedKeys.insert(ToLower(disp));
+                        }
+                    }
+                }
+                valNameLen = sizeof(valName) / sizeof(valName[0]);
+                valDataBytes = sizeof(valData);
+            }
+            RegCloseKey(hRun);
         }
     }
 }
@@ -1373,17 +1534,23 @@ namespace {
         return (exitCode == 0);
     }
 
-    bool DeleteFolderWithPrivileges(const std::wstring& path) {
-        std::wstring takeown = L"takeown.exe /f \"" + path + L"\" /r /d y";
+    bool DeletePathWithPrivileges(const std::wstring& path, bool isFolder) {
+        std::wstring takeown = isFolder
+            ? (L"takeown.exe /f \"" + path + L"\" /r /d y")
+            : (L"takeown.exe /f \"" + path + L"\"");
         RunCommandHidden(takeown, 12000);
 
-        std::wstring icacls = L"icacls.exe \"" + path + L"\" /grant *S-1-5-32-544:F /t /c /q";
+        std::wstring icacls = isFolder
+            ? (L"icacls.exe \"" + path + L"\" /grant *S-1-5-32-544:F /t /c /q")
+            : (L"icacls.exe \"" + path + L"\" /grant *S-1-5-32-544:F /c /q");
         RunCommandHidden(icacls, 12000);
 
         SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
         std::error_code ec;
-        fs::remove_all(path, ec);
-        return !fs::exists(path, ec);
+        if (isFolder) fs::remove_all(path, ec);
+        else fs::remove(path, ec);
+        std::error_code existsEc;
+        return !fs::exists(path, existsEc);
     }
 
     bool DeleteWindowsAppsPackageFolder(const std::wstring& folderPath) {
@@ -1441,13 +1608,19 @@ namespace {
         std::wstring psCmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encodePsBase64(psScript);
         RunCommandHidden(psCmd, 35000);
 
-        // 3. If folder still exists on disk, take ownership and remove it
+        // 3. If folder still exists on disk, unlock any running processes/services, then take ownership and remove it
         std::error_code ec;
         if (fs::exists(folderPath, ec)) {
-            DeleteFolderWithPrivileges(folderPath);
+            std::set<std::wstring> ownedServices;
+            UnlockPathForDeletion(folderPath, true, ownedServices);
+            bool removed = DeletePathWithPrivileges(folderPath, true);
+            if (removed) {
+                DeleteOwnedServicesIfBinaryRemoved(ownedServices);
+            }
+            return removed;
         }
 
-        return !fs::exists(folderPath, ec);
+        return true;
     }
 }
 
@@ -1496,18 +1669,20 @@ bool Cleaner::DeleteSelectedItems(std::vector<LeftoverItem>& items, std::vector<
             }
 
             // Fallback to direct removal if Recycle Bin still failed
+            std::error_code opEc;
             if (!deleted && fs::exists(item.fullPath, ec)) {
-                auto tryDirectRemove = [&](std::error_code& removeEc) {
-                    removeEc.clear();
+                auto tryDirectRemove = [&](std::error_code& removeOpEc) {
+                    removeOpEc.clear();
                     if (isFolder) {
-                        fs::remove_all(item.fullPath, removeEc);
+                        fs::remove_all(item.fullPath, removeOpEc);
                     } else {
-                        fs::remove(item.fullPath, removeEc);
+                        fs::remove(item.fullPath, removeOpEc);
                     }
-                    return !fs::exists(item.fullPath, removeEc);
+                    std::error_code existsEc;
+                    return !fs::exists(item.fullPath, existsEc);
                 };
 
-                deleted = tryDirectRemove(ec);
+                deleted = tryDirectRemove(opEc);
 
                 // Retry unlock + direct removal only while processes/services are actively being unlocked
                 if (!deleted) {
@@ -1516,7 +1691,7 @@ bool Cleaner::DeleteSelectedItems(std::vector<LeftoverItem>& items, std::vector<
                             break;
                         }
                         ClearReadOnlyAttributes(item.fullPath, isFolder);
-                        deleted = tryDirectRemove(ec);
+                        deleted = tryDirectRemove(opEc);
                         if (!deleted) {
                             Sleep(150);
                         }
@@ -1524,8 +1699,8 @@ bool Cleaner::DeleteSelectedItems(std::vector<LeftoverItem>& items, std::vector<
                 }
 
                 // Try elevated takeown/icacls fallback if access denied (Error 5)
-                if (!deleted && isFolder && ec.value() == 5) {
-                    deleted = DeleteFolderWithPrivileges(item.fullPath);
+                if (!deleted && opEc.value() == ERROR_ACCESS_DENIED) {
+                    deleted = DeletePathWithPrivileges(item.fullPath, isFolder);
                 }
             } else {
                 deleted = !fs::exists(item.fullPath, ec);
@@ -1537,7 +1712,7 @@ bool Cleaner::DeleteSelectedItems(std::vector<LeftoverItem>& items, std::vector<
                 if (ScheduleDeleteOnReboot(item.fullPath, isFolder)) {
                     errors.push_back(L"In use by system; scheduled for removal on next restart: " + item.fullPath);
                 } else {
-                    errors.push_back(L"Failed to delete file/folder: " + item.fullPath + L" (" + std::to_wstring(ec.value()) + L")");
+                    errors.push_back(L"Failed to delete file/folder: " + item.fullPath + L" (" + std::to_wstring(opEc.value()) + L")");
                 }
                 allSuccess = false;
             }
@@ -1572,6 +1747,24 @@ bool Cleaner::DeleteSelectedItems(std::vector<LeftoverItem>& items, std::vector<
                             allSuccess = false;
                         }
                     }
+                }
+            }
+        } else if (item.type == LeftoverType::RegistryValue) {
+            if (item.regRoot != nullptr && !item.regSubKey.empty() && !item.regValueName.empty()) {
+                HKEY hKey = nullptr;
+                REGSAM accessSam = KEY_SET_VALUE;
+                if (item.regSam != 0) accessSam |= item.regSam;
+                LONG openRes = RegOpenKeyExW(item.regRoot, item.regSubKey.c_str(), 0, accessSam, &hKey);
+                if (openRes == ERROR_SUCCESS) {
+                    LONG delRes = RegDeleteValueW(hKey, item.regValueName.c_str());
+                    RegCloseKey(hKey);
+                    if (delRes != ERROR_SUCCESS && delRes != ERROR_FILE_NOT_FOUND) {
+                        errors.push_back(L"Failed to delete registry value: " + item.fullPath + L" (Error: " + std::to_wstring(delRes) + L")");
+                        allSuccess = false;
+                    }
+                } else if (openRes != ERROR_FILE_NOT_FOUND) {
+                    errors.push_back(L"Failed to open registry key for value removal: " + item.fullPath + L" (Error: " + std::to_wstring(openRes) + L")");
+                    allSuccess = false;
                 }
             }
         }

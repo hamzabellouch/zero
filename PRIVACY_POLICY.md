@@ -1,6 +1,6 @@
 # Privacy Policy - Zero
 
-Last Updated: October 17, 2026
+Last Updated: January 1, 2027
 
 
 ### 0. Rule 0: Disclaimer on Modified Builds, External Binaries & Unofficial Forks:
@@ -22,7 +22,7 @@ To perform its core uninstallation, deep cleaning, and task management features,
 - **Installed Application Metadata:** Software display names, publisher details, versions, install locations, registry keys, and application icons are enumerated directly from local system registry hives and application directories in volatile memory.
 - **Active System Process Metrics:** Process IDs (PIDs), executable names, executable paths, CPU utilization percentages, RAM working sets, disk I/O rates, and network bandwidth counters are sampled locally in real time via operating system diagnostic APIs.
 - **File System & Registry Scanning Paths:** Candidate directories in local user directories (`AppData`, `ProgramData`, `Program Files`) and registry keys (`HKCU\Software`, `HKLM\Software`) are traversed locally to detect leftover residual fragments associated with target applications.
-- **Local Preferences & UI State:** Minimal interface options (such as current view mode, sorting criteria, and window dimensions) are handled during runtime and never transmitted externally.
+- **Local Preferences & UI State:** Minimal interface options (theme mode, row size mode, and language) are stored locally in `Zero.ini` (beside the executable on Windows when writable, or in your user config directory via Qt on Linux/macOS) and are never transmitted externally.
 
 
 ### 3. Permissions & System Access Used & Their Purposes:
@@ -64,15 +64,15 @@ Zero complies fully with system safety and data integrity guidelines:
 ### 6. Data Retention & Lifecycle:
 
 - **Volatile Memory Execution:** Process snapshots, resource counters, and leftover scan results are maintained only in volatile memory (RAM) and are discarded immediately upon dialog closure or application exit.
-- **Zero Installation Footprint:** Zero is completely portable and standalone. It requires no background services, registers no system startup entries, and leaves zero persistent operational footprint on your system.
+- **Minimal Local Footprint:** Zero is portable and standalone (Setup installers are also available). It requires no background services, registers no system startup entries, and stores only an optional local `Zero.ini` file for UI preferences (theme, row size, and language).
 
 
 ### 7. Managing Privileges & User Rights:
 You maintain complete control over how Zero runs on your computer:
 
-**A. Standard User vs. Administrator Execution:** You may run Zero as a standard non-elevated user to safely manage user-level applications and monitor processes without granting administrator privileges.
+**A. Standard User vs. Administrator Execution:** On Windows, `Zero.exe` requests Administrator privileges at launch (`requireAdministrator`) to run uninstallers and manage protected system locations and registry keys. On Linux and macOS, Zero runs as a standard non-elevated user and requests elevation (such as `pkexec` on Linux) only when removing system-wide packages.
 
-**B. Complete Portability:** Because Zero does not install background services or registry locks, deleting the standalone executable completely and instantly removes Zero from your device.
+**B. Complete Portability:** For portable builds, Zero does not install background services or startup entries, so deleting the executable (and `Zero.ini`, if present) removes Zero from your device.
 
 
 ### 8. Contact & Support:
@@ -85,7 +85,7 @@ Email: hamzabellouchcontact@gmail.com
 
 
 # سياسة الخصوصية - Zero
-آخر تحديث: ١٧ أكتوبر ٢٠٢٦
+آخر تحديث: ١ يناير ٢٠٢٧
 
 ### ٠. القاعدة رقم ٠: إخلاء المسؤولية عن الإصدارات المعدلة والملفات التنفيذية الخارجية والمشاريع المشتقة:
 
@@ -106,7 +106,7 @@ Email: hamzabellouchcontact@gmail.com
 * **بيانات البرامج المثبتة:** يتم استخراج أسماء البرامج، والناشر، والإصدارات، ومسارات التثبيت، ومفاتيح الريجستري، والأيقونات محليًا داخل الذاكرة المؤقتة (RAM) مباشرة من سجل النظام ومجلدات البرامج.
 * **بيانات العمليات الجارية وموارد النظام:** يتم فحص معرّفات العمليات (PIDs)، وأسماء الملفات التنفيذية، ومساراتها، ونسب استهلاك المعالج (CPU)، والذاكرة (RAM)، ومعدلات القراءة والكتابة على القرص والشبكة محليًا في الوقت الفعلي عبر واجهات تشخيص النظام الرسمية.
 * **مسارات فحص المخلفات وسجل النظام:** يتم فحص المجلدات المحلية للمستخدم (`AppData` و `ProgramData` و `Program Files`) ومفاتيح الريجستري (`Software`) محلياً لرصد الملفات والمفاتيح المتبقية التابعة للتطبيقات المستهدفة.
-* **التفضيلات وحالة واجهة المستخدم:** يتم التعامل مع تفضيلات العرض البسيطة وأبعاد النوافذ أثناء وقت التشغيل فقط ولا يتم إرسالها خارج الجهاز أبداً.
+* **التفضيلات وحالة واجهة المستخدم:** يتم حفظ تفضيلات الواجهة البسيطة (الوضع الداكن/الفاتح، وحجم الصفوف، واللغة) محلياً فقط في ملف `Zero.ini` (بجانب الملف التنفيذي على Windows عند السماح بالكتابة، أو في مجلد إعدادات المستخدم على Linux وmacOS) ولا يتم إرسالها خارج الجهاز أبداً.
 
 
 ### ٣. الصلاحيات والوصول للنظام وأغراضها:
@@ -134,7 +134,7 @@ Email: hamzabellouchcontact@gmail.com
 
 * **عزل كامل لملفات ومجلدات النظام:** المجلدات الحيوية لنظام التشغيل (`Windows` و `System32` و `Microsoft` وغيرها) وفروع الريجستري الأساسية محمية بحواجز برمجية صارمة ولا يتم فحصها أو حذفها مطلقاً.
 * **حماية التطبيقات الشقيقة (Sibling Application Protection):** يقوم محرك فحص الذكاء الداخلي بتحليل أسماء الشركات المطورة والبرامج ذات الصلة (مثل التمييز بين Adobe Acrobat و Adobe Photoshop) لمنع حذف أي مكتبات أو ملفات مشتركة تابعة لبرامج شقيقة أخرى لنفس الشركة.
-* **الحذف الآمن عبر سلة المحذوفات (Recycle Bin):** يتم إرسال الملفات والمجلدات المتبقية التي يتقرر حذفها إلى سلة محذوفات النظام (`FOF_ALLOWUNDO`) لتمكين المستخدم من استرجاعها في حال الحذف بالخطأ.
+* **الحذف الآمن عبر سلة المحذوفات (Recycle Bin):** يتم إرسال الملفات والمجلدات المتبقية التي يتقرر حذفها إلى سلة محذوفات النظام (`FOF_ALLOWUNDO`) كلما أمكن ذلك لتمكين المستخدم من استرجاعها في حال الحذف بالخطأ.
 * **موافقة المستخدم والتحكم الكامل:** تُعرض جميع عناصر المخلفات المكتشفة في نافذة مراجعة تفاعلية مع خانات اختيار واضحة، مما يمنح المستخدم السيطرة الكاملة على ما يريد حذفه أو الإبقاء عليه قبل التنفيذ.
 
 
@@ -148,15 +148,15 @@ Email: hamzabellouchcontact@gmail.com
 ### ٦. الاحتفاظ بالبيانات ودورة حياتها:
 
 * **معالجة مؤقتة في الذاكرة (RAM):** يتم الاحتفاظ بنتائج فحص العمليات والمخلفات داخل الذاكرة العشوائية المؤقتة فقط، ويتم التخلص منها فور إغلاق النوافذ أو إنهاء التطبيق.
-* **انعدام الأثر المحلي (Zero Residual Footprint):** تطبيق Zero محمول بالكامل، ولا يقوم بتثبيت خدمات في الخلفية، ولا يضيف قيوداً على بدء التشغيل، ولا يترك ملفات إعدادات غير مرغوبة في النظام.
+* **أثر محلي ضئيل جداً:** تطبيق Zero محمول ومستقل (مع توفر مُثبّتات Setup أيضاً)، ولا يقوم بتثبيت خدمات في الخلفية، ولا يضيف قيوداً على بدء التشغيل، ويقتصر تخزينه المحلي على ملف إعدادات اختياري `Zero.ini` لتفضيلات الواجهة (المظهر، حجم الصفوف، واللغة).
 
 
 ### ٧. إدارة الصلاحيات وحقوق المستخدم:
 تحتفظ بالتحكم الكامل في كيفية تشغيل Zero على جهازك:
 
-**أ. التشغيل كمستخدم عادي مقابل التشغيل كمسؤول:** يمكنك تشغيل Zero كمستخدم عادي دون صلاحيات مسؤول لإلغاء تثبيت البرامج الخاصة بالمستخدم ومراقبة العمليات بأمان تام.
+**أ. التشغيل كمستخدم عادي مقابل التشغيل كمسؤول:** على Windows، يطلب ملف `Zero.exe` صلاحيات المسؤول عند التشغيل (`requireAdministrator`) لتشغيل برامج إلغاء التثبيت وإدارة المسارات ومفاتيح الريجستري المحمية. أما على Linux وmacOS فيعمل Zero كمستخدم عادي ويطلب الترقية (مثل `pkexec` على Linux) فقط عند إزالة حزم النظام.
 
-**ب. المحمولية الكاملة:** نظراً لأن Zero لا يثبت أي خدمات في النظام، فإن حذف الملف التنفيذي المحمول يؤدي فوراً إلى إزالة الأداة من جهازك بالكامل دون أي بقايا.
+**ب. المحمولية الكاملة:** في النسخ المحمولة، لا يثبت Zero أي خدمات في الخلفية أو قيود بدء تشغيل، لذا فإن حذف الملف التنفيذي (وملف `Zero.ini` إن وُجد) يزيل الأداة من جهازك.
 
 
 ### ٨. التواصل والدعم:

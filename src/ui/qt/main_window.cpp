@@ -42,8 +42,8 @@
 #include <cwctype>
 
 namespace {
-    const char *APP_VERSION_STR = "0.1.2-beta";
-    const char *APP_USER_AGENT = "Zero-Updater/0.1.2";
+    const char *APP_VERSION_STR = "0.1.3-beta";
+    const char *APP_USER_AGENT = "Zero-Updater/0.1.3";
     const char *GITHUB_API_LATEST = "https://api.github.com/repos/hamzabellouch/zero/releases/latest";
     const char *GITHUB_RELEASES_URL = "https://github.com/hamzabellouch/zero/releases";
 
@@ -1504,13 +1504,42 @@ void MainWindow::onUninstallSelected() {
         return;
     }
 
-    std::string err;
-    if (!m_scanner->LaunchUninstall(app, err)) {
+    auto okFlag = std::make_shared<bool>(false);
+    auto errMsg = std::make_shared<std::string>();
+    ZeroCore::IAppScanner *scannerPtr = m_scanner.get();
+
+    QDialog progressDlg(this, Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowTitleHint);
+    progressDlg.setWindowTitle(trText("Uninstalling", "إلغاء التثبيت", "Désinstallation"));
+    progressDlg.setFixedSize(380, 110);
+    auto *pLayout = new QVBoxLayout(&progressDlg);
+    pLayout->setContentsMargins(18, 16, 18, 16);
+    auto *pLabel = new QLabel(trText("Uninstalling %1...", "جارٍ إلغاء تثبيت %1...", "Désinstallation de %1...").arg(appName), &progressDlg);
+    pLabel->setWordWrap(true);
+    auto *pBar = new QProgressBar(&progressDlg);
+    pBar->setRange(0, 0);
+    pLayout->addWidget(pLabel);
+    pLayout->addWidget(pBar);
+
+    QPointer<QDialog> pDlgPtr(&progressDlg);
+    QThread *worker = QThread::create([scannerPtr, app, okFlag, errMsg, pDlgPtr]() {
+        *okFlag = scannerPtr->LaunchUninstall(app, *errMsg);
+        if (pDlgPtr) {
+            QMetaObject::invokeMethod(pDlgPtr.data(), [pDlgPtr]() {
+                if (pDlgPtr) pDlgPtr->accept();
+            }, Qt::QueuedConnection);
+        }
+    });
+    worker->start();
+    progressDlg.exec();
+    worker->wait();
+    delete worker;
+
+    if (!*okFlag) {
         QMessageBox::warning(this,
             trText("Uninstall Failed", "فشل إلغاء التثبيت", "Échec de la désinstallation"),
-            err.empty()
+            errMsg->empty()
                 ? trText("Failed to uninstall %1.", "فشل إلغاء تثبيت %1.", "Impossible de désinstaller %1.").arg(appName)
-                : QString::fromStdString(err));
+                : QString::fromStdString(*errMsg));
         return;
     }
 
@@ -1534,14 +1563,41 @@ void MainWindow::onForceRemoveSelected() {
         return;
     }
 
-    std::string err;
-    m_scanner->ForceRemove(app, err);
-    showLeftoversDialog(app);
-    if (!err.empty()) {
+    auto errMsg = std::make_shared<std::string>();
+    ZeroCore::IAppScanner *scannerPtr = m_scanner.get();
+
+    QDialog progressDlg(this, Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowTitleHint);
+    progressDlg.setWindowTitle(trText("Force Removal", "حذف قسري", "Suppression forcée"));
+    progressDlg.setFixedSize(380, 110);
+    auto *pLayout = new QVBoxLayout(&progressDlg);
+    pLayout->setContentsMargins(18, 16, 18, 16);
+    auto *pLabel = new QLabel(trText("Force removing %1...", "جارٍ الحذف القسري لـ %1...", "Suppression forcée de %1...").arg(appName), &progressDlg);
+    pLabel->setWordWrap(true);
+    auto *pBar = new QProgressBar(&progressDlg);
+    pBar->setRange(0, 0);
+    pLayout->addWidget(pLabel);
+    pLayout->addWidget(pBar);
+
+    QPointer<QDialog> pDlgPtr(&progressDlg);
+    QThread *worker = QThread::create([scannerPtr, app, errMsg, pDlgPtr]() {
+        scannerPtr->ForceRemove(app, *errMsg);
+        if (pDlgPtr) {
+            QMetaObject::invokeMethod(pDlgPtr.data(), [pDlgPtr]() {
+                if (pDlgPtr) pDlgPtr->accept();
+            }, Qt::QueuedConnection);
+        }
+    });
+    worker->start();
+    progressDlg.exec();
+    worker->wait();
+    delete worker;
+
+    if (!errMsg->empty()) {
         QMessageBox::warning(this,
             trText("Force Removal Notice", "تنبيه الحذف القسري", "Avis de suppression forcée"),
-            QString::fromStdString(err));
+            QString::fromStdString(*errMsg));
     }
+    showLeftoversDialog(app);
     onRefresh();
 }
 

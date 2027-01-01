@@ -135,7 +135,10 @@ namespace ZeroCore {
                 { libDir + "/Containers",              L"Sandbox Container" },
                 { libDir + "/Group Containers",        L"Shared Group Container" },
                 { libDir + "/WebKit",                  L"WebKit Data" },
-                { libDir + "/HTTPStorages",            L"HTTP Storage Data" }
+                { libDir + "/HTTPStorages",            L"HTTP Storage Data" },
+                { libDir + "/LaunchAgents",            L"Launch Agent" },
+                { libDir + "/Cookies",                 L"Cookies Data" },
+                { libDir + "/Application Scripts",     L"Application Scripts" }
             };
 
             std::unordered_set<std::string> seenPaths;
@@ -191,7 +194,10 @@ namespace ZeroCore {
                 libDir + "/Containers",
                 libDir + "/Group Containers",
                 libDir + "/WebKit",
-                libDir + "/HTTPStorages"
+                libDir + "/HTTPStorages",
+                libDir + "/LaunchAgents",
+                libDir + "/Cookies",
+                libDir + "/Application Scripts"
             };
 
             bool allSuccess = true;

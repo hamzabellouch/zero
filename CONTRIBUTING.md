@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for your interest in contributing to **Zero**! Zero is a fast, lightweight, and cross-platform portable uninstaller, deep residual cleaner, and real-time process manager built with modern C++17, native Win32 APIs, and cross-platform Qt6.
+Thank you for your interest in contributing to **Zero**! Zero is a fast, lightweight, and cross-platform portable uninstaller, deep residual cleaner, and real-time process manager built with modern C++23, native Win32 APIs, and cross-platform Qt6.
 
 Before submitting a bug report or feature request, please search existing issues (including closed ones) to ensure it hasn't already been reported or discussed. If there are no duplicates, feel free to submit a new issue using the appropriate template.
 
@@ -45,7 +45,7 @@ If you wish to contribute directly by submitting code:
 
 1. **Discuss First:** Leave a comment under an existing issue or open a new issue describing the changes you plan to make before writing code.
 2. **Avoid Conflicts:** Comment on the issue to let others know you are working on it to prevent duplicate efforts.
-3. **Follow Code Style:** Ensure your code adheres to modern C++17 standards, RAII for memory and handle management, clean separation of platform-specific code within `src/platform/`, and safe API patterns.
+3. **Follow Code Style:** Ensure your code adheres to modern C++23 standards, RAII for memory and handle management, clean separation of platform-specific code within `src/platform/`, and safe API patterns.
 
 
 
@@ -62,8 +62,8 @@ If you are new to the project:
 To build Zero locally:
 
 1. **Prerequisites:**
-   - **Windows Native Build:** Visual Studio 2022 (Community or higher) with Desktop C++ development workload (MSVC x64) and Windows 10/11 SDK.
-   - **Cross-Platform Build (Linux / macOS / Windows):** CMake 3.16+, C++17 compatible compiler (GCC, Clang, or MSVC), and Qt6 (or Qt5) development packages (`qt6-base-dev` on Linux, `brew install qt@6` on macOS).
+   - **Windows Native Build:** Visual Studio 2022 (Community or higher) with Desktop C++ development workload (MSVC x64) and Windows 10/11 SDK, or GCC / MinGW (w64devkit).
+   - **Cross-Platform Build (Linux / macOS / Windows):** CMake 3.20+, C++23 compatible compiler (GCC, Clang, or MSVC), and Qt6 (or Qt5) development packages (`qt6-base-dev` on Linux, `brew install qt@6` on macOS).
 
 2. **Steps:**
    - **Windows Standalone (`Zero.exe`):**

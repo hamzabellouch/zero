@@ -20,7 +20,7 @@ Cleanly uninstall desktop and store applications, eradicate leftover files and r
 
 Unlike traditional utilities that bundle intrusive advertisements, background telemetry services, or heavy installer packages, Zero operates **100% on-device** and offline without collecting or transmitting any personal information or telemetry data. On Windows, it runs as a pure standalone native executable compiled with a static C++ runtime (`/MT`), launching in under 100 milliseconds with an ultra-low memory footprint under 10 MB. On Linux and macOS, Zero delivers the same powerful scanning and management capabilities through a unified, native Qt6 interface.
 
-Zero is built following modern C++20 standards, featuring an intelligent **Sibling Application Protection** engine that protects shared vendor components during leftover cleanup, safe **Recycle Bin integration** for recoverable file deletions, an in-place auto-updater via GitHub releases, and a responsive Midnight Navy dark user interface with Per-Monitor High-DPI scaling.
+Zero is built following modern C++23 standards, featuring an intelligent **Sibling Application Protection** engine that protects shared vendor components during leftover cleanup, safe **Recycle Bin integration** for recoverable file deletions, an in-place auto-updater via GitHub releases, and a responsive Midnight Navy dark user interface with Per-Monitor High-DPI scaling.
 
 
 
@@ -45,20 +45,20 @@ Zero UI & Features:
 | Feature | Method / API Used | Performance & Speed | Privacy & Safety Level | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | **Desktop Application Uninstallation** | `AppManager::EnumerateDesktopApps` & Win32 Registry APIs | **Instant** (< 200 ms) | **100% Local / Safe** | Discovers installed 32-bit and 64-bit desktop programs, calculates accurate folder disk sizes, extracts crisp high-DPI icons, and initiates standard or silent uninstallers. |
-| **Windows Store (UWP/MSIX) Apps** | `AppManager::EnumerateStoreApps` & PowerShell AppX Cmdlets | **Fast** (< 1 sec) | **100% Local** | Lists modern Windows Store packages with package family metadata and uninstalls them cleanly via `Remove-AppxPackage` without leaving store artifacts. |
+| **Windows Store (UWP/MSIX) Apps** | `AppManager::EnumerateStoreApps` (Registry) & PowerShell `Remove-AppxPackage` | **Fast** (< 1 sec) | **100% Local** | Lists modern Windows Store packages with package family metadata and uninstalls them cleanly via `Remove-AppxPackage` without leaving store artifacts. |
 | **Deep Residual & Leftover Scanner** | `Cleaner::ScanLeftovers`, File & Registry Traversal | **Rapid** (< 3 sec) | **100% On-Device** | Performs comprehensive recursive scans of `Program Files`, `AppData`, `ProgramData`, and `HKCU`/`HKLM\Software` trees to detect leftover files and registry keys. |
 | **Sibling Application Protection** | `Cleaner::GenerateSiblingExclusions` & Token Analyzer | **Instant** (< 5 ms) | **High Safety** | Heuristically detects related sibling applications from the same publisher (e.g. Adobe Acrobat vs. Photoshop) to prevent accidental deletion of shared vendor resources. |
 | **Safe Residual Deletion & Recovery** | `Cleaner::DeleteSelectedItems` & `SHFileOperationW` (`FOF_ALLOWUNDO`) | **Instant** | **Reversible / Safe** | Safely routes removed leftover files and folders directly to the OS Recycle Bin for undoability, while cleanly purging orphaned registry keys and values. |
-| **Real-Time Task & Process Engine** | `ProcessManager::UpdateSnapshot`, `PSAPI` & `Toolhelp32` | **Real-Time** (1 Hz refresh) | **100% Local** | Monitors active processes with per-process and system-wide CPU utilization %, RAM working set, disk I/O throughput (B/s), and network traffic rate. |
+| **Real-Time Task & Process Engine** | `ProcessManager::UpdateSnapshot`, `PSAPI` & `Toolhelp32` | **Real-Time** (1.5 s refresh) | **100% Local** | Monitors active processes with per-process and system-wide CPU utilization %, RAM working set, disk I/O throughput (B/s), and network traffic rate. |
 | **Process Instance Grouping & Tree Kill** | `ProcessManager::TerminateProcessGroup` & Win32 Process APIs | **Instant** (< 50 ms) | **Controlled** | Groups multi-process software (browsers, Electron runtimes) into single aggregated rows and provides one-click termination of full process trees. |
 | **High-Performance Search & Filter** | Instant Substring Token Filter & Owner-Drawn Lists | **Zero Latency** (Instant) | **100% On-Device** | Filters hundreds of installed programs and processes instantly on keystroke with custom owner-drawn capsule controls and zero UI stutter. |
-| **Portable Zero-Footprint Standalone Binary** | Statically linked MSVC (`/MT`) or GCC (`-static`), Single `.exe` (< 5 MB) | **Blazing Fast** (< 100 ms launch) | **Zero System Footprint** | Requires no installation wizard, no external DLL dependencies, no background services, and writes zero configuration clutter to the host system. |
+| **Portable Zero-Footprint Standalone Binary** | Statically linked MSVC (`/MT`) or GCC (`-static`), Single `.exe` (< 5 MB) | **Blazing Fast** (< 100 ms launch) | **Minimal Footprint** | Requires no installation wizard (Setup installers are also provided), no external DLL dependencies, and no background services; stores only an optional `Zero.ini` beside the executable for UI preferences. |
 | **Check for Updates & In-Place Auto-Update** | Native `WinINet` HTTPS & GitHub Releases API (`hamzabellouch/zero`) | **Instant** (< 1 sec) | **100% On-Demand / Privacy-Safe** | Checks GitHub releases on demand with zero background telemetry, compares SemVer tags, and seamlessly updates the portable binary in-place without manual file downloads. |
 | **WindowsApps (UWP) Residual Eraser** | PowerShell AppX + Targeted Ownership & ACL Engine | **Rapid** (< 2 sec) | **100% Local / Safe** | Safely unregisters AppX/MSIX packages and eradicates stubbornly locked package folders in `C:\Program Files\WindowsApps`, preventing Access Denied (Error 5) errors. |
 | **Modern Midnight Navy Theme & High-DPI UI** | Double-buffered GDI+ / Win32 Custom Draw & Qt6 Palette | **Smooth 60+ FPS** | **N/A** | Features an elegant Midnight Navy aesthetic (`#141A24` background, `#1A212D` title bar, `#283548` soft borders, `#0078D7` blue accents) with anti-aliased capsule pill buttons. |
 | **Cross-Platform Architecture (Linux & macOS)** | Modern Qt6 GUI with native platform engines (`/proc`, `libproc`) | **Native Speed** | **100% Local** | Seamlessly extends application discovery, deep cleaning, and real-time process monitoring across Linux distributions and macOS environments. |
-| **Data Export (HTML & CSV)** | Native Report Generator Engine | **Instant** (< 50 ms) | **100% Local** | Exports full installed application lists and process inventory snapshots into clean HTML and CSV tables for auditing and documentation. |
-| **Zero Telemetry / 100% Privacy** | Pure Local Code, No Network Sockets, No Trackers | **N/A** | **Complete Privacy** | Zero analytics SDKs, zero crash report collectors, zero advertising frameworks, and zero outbound network transmission. |
+| **Data Export (HTML, CSV & TXT)** | Native Report Generator Engine | **Instant** (< 50 ms) | **100% Local** | Exports full installed application lists and process inventory snapshots into clean HTML, CSV, and TXT reports for auditing and documentation. |
+| **Zero Telemetry / 100% Privacy** | Pure Local Code, No Background Telemetry, No Trackers | **N/A** | **Complete Privacy** | Zero analytics SDKs, zero crash report collectors, zero advertising frameworks, and zero background outbound network transmission (network access occurs only when you manually check for updates). |
 
 
 
@@ -72,9 +72,9 @@ Zero follows clean architecture principles for maximum execution speed, safety, 
   - High-throughput differential sampling for real-time CPU percentages, memory working sets, and disk/network I/O transfer rates
 
 * **Language & Build Tooling:**
-  - `100% Modern C++20` (`/std:c++20` / `-std=c++20`) with strict type safety, RAII memory management, and zero garbage collection overhead
+  - `100% Modern C++23` (`/std:c++23` / `-std=c++23`) with strict type safety, RAII memory management, and zero garbage collection overhead
   - Windows: Dual-toolchain support via `build.bat` using `Microsoft Visual C++ (MSVC 2022)` (`/MT`) or `GCC / MinGW (w64devkit)` (`-static`) with `/O2` maximum speed optimizations for a standalone zero-dependency executable
-  - Linux & macOS: `CMake 3.16+` cross-platform build orchestration with automated `CPack` distribution packaging (TGZ, DEB, RPM, DMG, DragNDrop)
+  - Linux & macOS: `CMake 3.20+` cross-platform build orchestration with automated `CPack` distribution packaging (TGZ, DEB, RPM, DMG, DragNDrop)
 
 * **UI Framework & Design System:**
   - Windows Native: Win32 API, GDI+, Custom Double-Buffered Owner-Drawn ListView (`LVS_OWNERDRAWFIXED`), custom dark menu bar, search capsule, and anti-aliased typography
@@ -98,11 +98,11 @@ Zero follows clean architecture principles for maximum execution speed, safety, 
 1. Go to the Releases page:
    https://github.com/hamzabellouch/zero/releases
 
-2. Download the latest binary for your operating system (`Zero.exe` for Windows, `.AppImage` for Linux, or `.dmg` for macOS).
+2. Download the latest Portable or Setup artifact for your operating system (`Zero-v*-Windows-Portable.exe` / `Zero-v*-Windows-Setup.exe` for Windows, `Zero-v*-Linux-Portable.AppImage` / `Zero-v*-Linux-Setup.deb` for Linux, or `Zero-v*-macOS-Portable.dmg` / `Zero-v*-macOS-Setup.pkg` for macOS).
 
-3. Zero is **100% portable**: run the executable directly from any folder or USB flash drive — no installation wizard required.
+3. Portable builds run directly from any folder or USB flash drive with no installation wizard required (Setup installers are also available for Windows, Linux, and macOS).
 
-4. *(Recommended on Windows)*: Run as Administrator to allow full access for launching uninstallers and cleaning protected system registry keys.
+4. *(On Windows)*: Zero automatically requests Administrator privileges at launch (`requireAdministrator`) to allow full access for launching uninstallers and cleaning protected system registry keys.
 
 ## 🔨 Building from Source
 

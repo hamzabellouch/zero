@@ -1,7 +1,7 @@
-cmake_minimum_required(VERSION 3.16)
-project(Zero VERSION 0.1.2 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.20)
+project(Zero VERSION 0.1.3 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # ==============================================================================
@@ -118,8 +118,8 @@ if(Qt6_FOUND OR Qt5_FOUND)
                 MACOSX_BUNDLE_BUNDLE_NAME "Zero"
                 MACOSX_BUNDLE_BUNDLE_IDENTIFIER "com.zero.uninstaller"
                 MACOSX_BUNDLE_ICON_FILE "Zero.icns"
-                MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.2"
-                MACOSX_BUNDLE_BUNDLE_VERSION "0.1.2.0"
+                MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.3"
+                MACOSX_BUNDLE_BUNDLE_VERSION "0.1.3.0"
                 MACOSX_BUNDLE_COPYRIGHT "Copyright (C) 2027 Hamza Bellouch. All rights reserved."
                 MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/Info.plist.in"
             )
@@ -156,7 +156,7 @@ endif()
 set(CPACK_PACKAGE_NAME "Zero")
 set(CPACK_PACKAGE_VENDOR "Hamza Bellouch")
 set(CPACK_PACKAGE_CONTACT "hamzabellouchcontact@gmail.com")
-set(CPACK_PACKAGE_VERSION "0.1.2")
+set(CPACK_PACKAGE_VERSION "0.1.3")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Fast, lightweight standalone uninstaller and leftover cleaner.")
 
 if(APPLE)

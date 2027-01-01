@@ -1,8 +1,8 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2-beta"
+  #define MyAppVersion "0.1.3-beta"
 #endif
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "0.1.2.0"
+  #define MyAppNumericVersion "0.1.3.0"
 #endif
 
 #define MyAppName "Zero"

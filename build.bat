@@ -68,7 +68,20 @@ if errorlevel 1 (
 cd ..
 
 echo [3/3] Compiling and Linking C++ Sources (Optimized /MT Standalone)...
-cl.exe /nologo /O2 /W3 /MT /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /GS /guard:cf /Gy ^
+set "CXX_STD=/std:c++23"
+set "PROBE_CPP=%TEMP%\zero_cxx23_probe.cpp"
+echo int main(){return 0;} > "!PROBE_CPP!"
+cl.exe /nologo /Zs /std:c++23 "!PROBE_CPP!" 2>&1 | findstr /c:"D9002" >nul
+if not errorlevel 1 (
+    set "CXX_STD=/std:c++23preview"
+    cl.exe /nologo /Zs /std:c++23preview "!PROBE_CPP!" 2>&1 | findstr /c:"D9002" >nul
+    if not errorlevel 1 (
+        set "CXX_STD=/std:c++latest"
+    )
+)
+del /f /q "!PROBE_CPP!" >nul 2>&1
+echo [Info] Using MSVC standard flag: !CXX_STD!
+cl.exe /nologo /O2 /W3 /MT !CXX_STD! /EHsc /utf-8 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /GS /guard:cf /Gy ^
     /Fo"build\\" ^
     /Fe"bin\Zero.exe" ^
     src\main.cpp src\app_manager.cpp src\cleaner.cpp src\ui_leftovers_dlg.cpp src\ui_scan_dlg.cpp src\process_manager.cpp src\updater.cpp ^
@@ -100,7 +113,7 @@ if errorlevel 1 (
 )
 
 echo [3/3] Compiling and Linking C++ Sources with GCC (Optimized / Static Standalone)...
-g++.exe -std=c++20 -O2 -mwindows -municode -static -ffunction-sections -fdata-sections -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -D_FORTIFY_SOURCE=2 ^
+g++.exe -std=c++23 -O2 -mwindows -municode -static -ffunction-sections -fdata-sections -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -D_FORTIFY_SOURCE=2 ^
     -o "bin\Zero.exe" ^
     src\main.cpp src\app_manager.cpp src\cleaner.cpp src\ui_leftovers_dlg.cpp src\ui_scan_dlg.cpp src\process_manager.cpp src\updater.cpp ^
     build\app.res.o ^

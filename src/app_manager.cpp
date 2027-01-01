@@ -483,11 +483,16 @@ bool AppManager::LaunchStandardUninstall(const InstalledApp& app, HWND hWndParen
         params.clear();
     }
 
-    // MSI /I -> /X conversion so it launches uninstall rather than modify/repair
+    // MSI /I -> /X conversion (match standalone /I or /i switch only, never inside paths/values)
     if (ToLower(file).find(L"msiexec") != std::wstring::npos) {
-        size_t pos = ToLower(params).find(L"/i");
-        if (pos != std::wstring::npos) {
-            params.replace(pos, 2, L"/X");
+        std::wstring lowerParams = ToLower(params);
+        for (size_t pos = 0; (pos = lowerParams.find(L"/i", pos)) != std::wstring::npos; pos += 2) {
+            bool leftBound = (pos == 0) || iswspace(lowerParams[pos - 1]);
+            bool rightBound = (pos + 2 == lowerParams.size()) || iswspace(lowerParams[pos + 2]) || lowerParams[pos + 2] == L'"';
+            if (leftBound && rightBound) {
+                params.replace(pos, 2, L"/X");
+                break;
+            }
         }
     }
 
@@ -560,11 +565,16 @@ bool AppManager::UninstallStoreApp(const InstalledApp& app, std::wstring& errorM
         return out;
     };
 
+    std::wstring escPkg = escapePsSingleQuoted(app.packageFullName);
+    std::wstring escName = escapePsSingleQuoted(app.displayName);
     std::wstring psScript =
-        L"Get-AppxPackage -AllUsers -Package '" + escapePsSingleQuoted(app.packageFullName) + L"' | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue; "
-        L"Get-AppxProvisionedPackage -Online | Where-Object { $_.PackageName -eq '" + escapePsSingleQuoted(app.packageFullName) +
-        L"' -or $_.DisplayName -eq '" + escapePsSingleQuoted(app.displayName) +
-        L"' } | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue";
+        L"$ErrorActionPreference = 'Continue'; "
+        L"$pkgs = @(Get-AppxPackage -AllUsers -Package '" + escPkg + L"' -ErrorAction SilentlyContinue); "
+        L"foreach ($p in $pkgs) { Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction SilentlyContinue }; "
+        L"$prov = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.PackageName -eq '" + escPkg +
+        L"' -or $_.DisplayName -eq '" + escName + L"' }); "
+        L"foreach ($pv in $prov) { Remove-AppxProvisionedPackage -Online -PackageName $pv.PackageName -ErrorAction SilentlyContinue }; "
+        L"if (Get-AppxPackage -AllUsers -Package '" + escPkg + L"' -ErrorAction SilentlyContinue) { exit 2 }";
 
     std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encodePsBase64(psScript);
 
@@ -581,12 +591,23 @@ bool AppManager::UninstallStoreApp(const InstalledApp& app, std::wstring& errorM
         return false;
     }
 
-    WaitForSingleObject(pi.hProcess, 45000); // Wait up to 45 seconds for completion
+    DWORD waitRes = WaitForSingleObject(pi.hProcess, 45000); // Wait up to 45 seconds for completion
+    if (waitRes == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        errorMessage = L"Timed out while waiting for PowerShell to uninstall Windows Store package.";
+        return false;
+    }
     DWORD exitCode = 0;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
+    if (exitCode == 2) {
+        errorMessage = L"Windows Store package is still registered after Remove-AppxPackage. Try Force Removal.";
+        return false;
+    }
     if (exitCode != 0) {
         errorMessage = L"Remove-AppxPackage returned error code: " + std::to_wstring(exitCode);
         return false;

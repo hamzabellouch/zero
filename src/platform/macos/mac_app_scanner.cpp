@@ -3,13 +3,18 @@
 #if defined(__APPLE__)
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <libproc.h>
 #include <filesystem>
 #include <vector>
 #include <string>
 #include <unordered_set>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <thread>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -141,7 +146,11 @@ namespace ZeroCore {
                 _exit(127);
             }
             int status = 0;
-            if (waitpid(pid, &status, 0) < 0) return false;
+            pid_t ret;
+            do {
+                ret = waitpid(pid, &status, 0);
+            } while (ret < 0 && errno == EINTR);
+            if (ret < 0) return false;
             return WIFEXITED(status) && WEXITSTATUS(status) == 0;
         }
 
@@ -262,6 +271,76 @@ namespace ZeroCore {
             return packages;
         }
 
+        std::string FindBrewExecutable() {
+            std::error_code ec;
+            if (fs::exists("/opt/homebrew/bin/brew", ec)) return "/opt/homebrew/bin/brew";
+            if (fs::exists("/usr/local/bin/brew", ec)) return "/usr/local/bin/brew";
+            return "brew";
+        }
+
+        void TerminateAppProcessesUnderPath(const std::string& appPath) {
+            if (appPath.empty() || IsProtectedSystemApp(appPath)) return;
+            std::string prefix = appPath;
+            if (prefix.back() != '/') prefix.push_back('/');
+
+            const pid_t selfPid = getpid();
+            int estimated = proc_listallpids(nullptr, 0);
+            if (estimated <= 0) return;
+            std::vector<pid_t> pids(static_cast<size_t>(estimated) + 64, 0);
+            int bytes = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+            if (bytes <= 0) return;
+            int count = bytes / static_cast<int>(sizeof(pid_t));
+
+            std::vector<pid_t> targets;
+            char pathBuf[PROC_PIDPATHINFO_MAXSIZE];
+            for (int i = 0; i < count; ++i) {
+                pid_t pid = pids[i];
+                if (pid <= 1 || pid == selfPid) continue;
+                int len = proc_pidpath(pid, pathBuf, sizeof(pathBuf));
+                if (len > 0) {
+                    std::string procPath(pathBuf, static_cast<size_t>(len));
+                    if (procPath.rfind(prefix, 0) == 0) {
+                        targets.push_back(pid);
+                    }
+                }
+            }
+
+            if (targets.empty()) return;
+            for (pid_t p : targets) kill(p, SIGTERM);
+            for (int step = 0; step < 10; ++step) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                bool anyAlive = false;
+                for (pid_t p : targets) {
+                    if (kill(p, 0) == 0) { anyAlive = true; break; }
+                }
+                if (!anyAlive) return;
+            }
+            for (pid_t p : targets) {
+                if (kill(p, 0) == 0) kill(p, SIGKILL);
+            }
+        }
+
+        bool IsSafeAdminRemovalPath(const std::string& appPath) {
+            if (appPath.empty() || IsProtectedSystemApp(appPath)) return false;
+            if (appPath.size() < 6 || appPath.compare(appPath.size() - 4, 4, ".app") != 0) return false;
+            if (appPath.rfind("/Applications/", 0) == 0) return true;
+            const char* home = std::getenv("HOME");
+            if (home && home[0] != '\0') {
+                std::string userApps = std::string(home) + "/Applications/";
+                if (appPath.rfind(userApps, 0) == 0) return true;
+            }
+            return false;
+        }
+
+        bool RemoveAppWithAdminPrivileges(const std::string& appPath) {
+            if (!IsSafeAdminRemovalPath(appPath)) return false;
+            return RunArgs({
+                "osascript", "-e",
+                "on run argv\ndo shell script \"/bin/rm -rf -- \" & quoted form of (item 1 of argv) with administrator privileges\nend run",
+                appPath
+            });
+        }
+
         bool LaunchUninstall(const AppInfo& app, std::string& errorMsg) override {
             std::string appPath = WstringToUtf8(app.installLocation);
             if (IsProtectedSystemApp(appPath)) {
@@ -274,7 +353,7 @@ namespace ZeroCore {
                     errorMsg = "Invalid Homebrew Cask identifier.";
                     return false;
                 }
-                if (RunArgs({"brew", "uninstall", "--cask", app.id})) return true;
+                if (RunArgs({FindBrewExecutable(), "uninstall", "--cask", app.id})) return true;
                 errorMsg = "Homebrew failed to uninstall cask '" + app.id + "'.";
                 return false;
             }
@@ -305,17 +384,32 @@ namespace ZeroCore {
             }
 
             if (app.type == AppType::SystemPackage && app.publisher == L"Homebrew Cask") {
-                return LaunchUninstall(app, errorMsg);
+                if (app.id.empty() || app.id[0] == '-') {
+                    errorMsg = "Invalid Homebrew Cask identifier.";
+                    return false;
+                }
+                const std::string brew = FindBrewExecutable();
+                if (RunArgs({brew, "uninstall", "--cask", "--zap", app.id})) return true;
+                if (RunArgs({brew, "uninstall", "--cask", app.id})) return true;
+                errorMsg = "Homebrew failed to force-uninstall cask '" + app.id + "'.";
+                return false;
             }
 
             std::error_code ec;
             if (!appPath.empty() && fs::exists(appPath, ec)) {
+                TerminateAppProcessesUnderPath(appPath);
                 fs::remove_all(appPath, ec);
-                if (ec) {
-                    errorMsg = "Failed to remove application: " + ec.message();
-                    return false;
+                std::error_code existsEc;
+                if (!fs::exists(appPath, existsEc)) {
+                    return true;
                 }
-                return true;
+                if (ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted) {
+                    if (RemoveAppWithAdminPrivileges(appPath)) {
+                        return true;
+                    }
+                }
+                errorMsg = "Failed to remove application: " + ec.message();
+                return false;
             }
             errorMsg = "Application path does not exist.";
             return false;

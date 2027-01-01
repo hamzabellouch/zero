@@ -16,8 +16,8 @@ flowchart TD
     UI --> PM["Real-Time Process Manager"]
     UI --> UP["Update Checker / In-Place Updater"]
 
-    AM --> OS1["Registry / AppX (Win) | dpkg/rpm/pacman/flatpak/snap (Linux) | .app/pkg (macOS)"]
-    CL --> OS2["Program Files, AppData, ProgramData, Registry | /opt, ~/.config | ~/Library"]
+    AM --> OS1["Registry / AppX (Win) | dpkg/rpm/pacman/flatpak/snap (Linux) | .app / Homebrew Cask (macOS)"]
+    CL --> OS2["Program Files, AppData, ProgramData, Registry | ~/.config, ~/.local/share, ~/.cache, ~/.var/app, ~/snap | ~/Library"]
     PM --> OS3["Toolhelp32 & PSAPI (Win) | /proc (Linux) | libproc (macOS)"]
     UP --> GH["GitHub Releases API (hamzabellouch/zero)"]
 ```
@@ -30,9 +30,9 @@ flowchart TD
 1. **Desktop & Store Scanning:**
    - **Windows:** Enumerates 32-bit and 64-bit desktop programs from the Windows Registry (`HKLM` / `HKCU` Uninstall keys) as well as Microsoft Store (UWP/MSIX) packages.
    - **Linux:** Discovers `.desktop` applications along with `apt`, `dnf`, `pacman`, `flatpak`, and `snap` packages.
-   - **macOS:** Scans `/Applications` and `~/Applications` for `.app` bundles.
+   - **macOS:** Scans `/Applications`, `/Applications/Utilities`, `/System/Applications`, `/System/Applications/Utilities`, and `~/Applications` for `.app` bundles, as well as Homebrew Cask (`/opt/homebrew/Caskroom`, `/usr/local/Caskroom`).
 2. **Uninstallation:**
-   - Launches the application's built-in uninstaller (standard or silent mode) or invokes the OS package manager (`Remove-AppxPackage` on Windows Store apps, `pkexec` on Linux system packages, `osascript` / Trash on macOS).
+   - Launches the application's built-in uninstaller (standard or silent mode) or invokes the OS package manager (`Remove-AppxPackage` on Windows Store apps, `pkexec` on Linux system packages and `flatpak uninstall` for Flatpak apps, `brew uninstall --cask` for Homebrew Casks, or `osascript` / Trash for macOS `.app` bundles).
 
 ---
 
@@ -47,13 +47,13 @@ flowchart LR
     D --> E["Safe Deletion (Recycle Bin / Trash + Registry Purge)"]
 ```
 
-- **Sibling Application Protection:** Before scanning, Zero inspects other installed apps from the same vendor/publisher (for example, keeping shared Adobe or JetBrains folders intact if another product from that vendor is still installed).
-- **Recoverable File Deletion:** On Windows, leftover files and folders are sent to the **Recycle Bin** (`FOF_ALLOWUNDO`) rather than permanently wiped, so you can restore them if needed.
+- **Sibling Application Protection (Windows):** Before scanning, Zero inspects other installed apps from the same vendor/publisher (for example, keeping shared Adobe or JetBrains folders intact if another product from that vendor is still installed).
+- **Recoverable File Deletion:** On Windows, leftover files and folders are sent to the **Recycle Bin** (`FOF_ALLOWUNDO`) first (falling back to direct removal only if Recycle Bin deletion fails or for `WindowsApps` package folders); on Linux and macOS, items are moved to **Trash** first (with an optional prompt before permanent deletion if Trash is unavailable).
 
 ---
 
 ### C. Real-Time Process Manager
-- Samples active processes at a steady interval (~1 Hz) to display per-process and system-wide **CPU %**, **RAM usage**, **Disk I/O**, and **Network activity**.
+- Samples active processes at a steady interval (~1.5 s / 1500 ms) to display per-process and system-wide **CPU %**, **RAM usage**, **Disk I/O**, and **Network activity**.
 - **Process Grouping & Tree Termination:** Multi-process apps (such as browsers or Electron apps) can be inspected together, and an entire process tree can be terminated in one action before uninstalling or cleaning locked files.
 
 ---
@@ -68,7 +68,7 @@ sequenceDiagram
     participant Disk as Local Folder
 
     App->>GH: Query latest release & download package
-    App->>Disk: Extract Zero.new.exe via system tar.exe
+    App->>Disk: Verify SHA-256 (if provided) & PE header (extract via tar.exe only if .zip) -> Zero.new.exe
     App->>Disk: Rename running Zero.exe -> Zero.old.exe
     App->>Disk: Move Zero.new.exe -> Zero.exe
     App->>Disk: Launch new Zero.exe & exit
@@ -76,7 +76,7 @@ sequenceDiagram
 ```
 
 > [!NOTE]
-> On **Linux** and **macOS**, clicking **Check for Updates...** opens the [GitHub Releases](https://github.com/hamzabellouch/zero/releases) page in your browser so you can download the latest archive manually.
+> On **Linux** and **macOS**, **Check for Updates...** also queries the GitHub Releases API directly (with optional SHA-256 verification), updates **AppImage** builds in-place on Linux, and downloads `.deb` / `.dmg` / `.pkg` releases to your Downloads folder (with a button to open the [GitHub Releases](https://github.com/hamzabellouch/zero/releases) page manually).
 
 ---
 
@@ -85,7 +85,7 @@ sequenceDiagram
 - **Use a Dedicated Folder (Windows):** Instead of running `Zero.exe` directly from `Downloads`, move it to a dedicated folder such as `C:\Apps\Zero\Zero.exe`. Files in `Downloads` are scrutinized much more strictly by Windows SmartScreen and antivirus heuristics.
 - **Close Target Apps Before Cleaning:** If an app is still running in the background (e.g., system tray or background updater), terminate it from Zero's **Process Manager** tab before uninstalling or scanning leftovers.
 - **Review Leftovers Before Deleting:** Always glance through the detected leftover paths and registry keys in the scan results dialog before confirming deletion.
-- **Run as Administrator When Needed:** Standard user mode works for most user-level apps, but cleaning system-wide leftovers (`Program Files`, `WindowsApps`, or `HKLM` registry keys) requires Administrator privileges on Windows (or `pkexec` authentication on Linux).
+- **Administrator Privileges:** On Windows, `Zero.exe` embeds `requireAdministrator` in its manifest and automatically requests Administrator elevation at launch so it can run uninstallers and clean system-wide leftovers (`Program Files`, `WindowsApps`, or `HKLM` registry keys). On Linux, Zero runs as a standard user and prompts for `pkexec` authentication only when uninstalling system packages.
 
 ---
 
@@ -93,7 +93,7 @@ sequenceDiagram
 
 ### 1. Windows Defender / SmartScreen Warning on Portable `.exe`
 - **Symptom:** Windows Defender quarantines `Zero.exe` or SmartScreen shows *"Windows protected your PC"* / *"Unknown publisher"*.
-- **Cause:** `Zero.exe` is an unsigned portable binary. New releases initially have low cloud reputation until enough users download them.
+- **Cause:** `Zero.exe` is distributed unsigned unless code-signing secrets are configured during release builds. New releases initially have low cloud reputation until enough users download them.
 - **Solution:**
   1. Open **Windows Security** → **Protection history** → select the alert → **Actions** → **Restore** (or **Allow on device**).
   2. Move `Zero.exe` out of `Downloads` into a dedicated folder (e.g., `C:\Apps\Zero`).

@@ -130,11 +130,13 @@ namespace ZeroCore {
             std::string lowerAppId = ToLowerAscii(StripDesktopPrefix(app.id));
 
             std::vector<std::pair<std::string, std::wstring>> baseScanDirs = {
-                { home + "/.config",      L"Leftover Configuration" },
-                { home + "/.local/share", L"Leftover Application Data" },
-                { home + "/.cache",       L"Leftover Cache" },
-                { home + "/.var/app",     L"Leftover Flatpak Data" },
-                { home + "/snap",         L"Leftover Snap Data" }
+                { home + "/.config",                   L"Leftover Configuration" },
+                { home + "/.local/share",              L"Leftover Application Data" },
+                { home + "/.local/state",              L"Leftover State Data" },
+                { home + "/.cache",                    L"Leftover Cache" },
+                { home + "/.var/app",                  L"Leftover Flatpak Data" },
+                { home + "/snap",                      L"Leftover Snap Data" },
+                { home + "/.local/share/applications", L"Leftover Desktop Entry" }
             };
 
             std::unordered_set<std::string> seenPaths;
@@ -147,7 +149,12 @@ namespace ZeroCore {
                      !ec && it != end; it.increment(ec)) {
                     std::error_code entryEc;
                     std::string fn = it->path().filename().string();
-                    if (!MatchesAppEntry(fn, lowerAppName, compactAppName, lowerAppId)) continue;
+                    std::string matchTarget = fn;
+                    if (baseEntry.second == L"Leftover Desktop Entry") {
+                        if (ToLowerAscii(it->path().extension().string()) != ".desktop") continue;
+                        matchTarget = it->path().stem().string();
+                    }
+                    if (!MatchesAppEntry(matchTarget, lowerAppName, compactAppName, lowerAppId)) continue;
 
                     std::string fullPath = it->path().string();
                     if (!seenPaths.insert(fullPath).second) continue;
@@ -183,6 +190,8 @@ namespace ZeroCore {
                 home + "/.config",
                 home + "/.local",
                 home + "/.local/share",
+                home + "/.local/share/applications",
+                home + "/.local/state",
                 home + "/.cache",
                 home + "/.var",
                 home + "/.var/app",

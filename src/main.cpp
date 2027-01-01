@@ -1071,6 +1071,8 @@ namespace {
         }
 
         // Wait for uninstaller process to complete cleanly before scanning leftovers
+        DWORD uninstallExitCode = 0;
+        bool gotExitCode = false;
         if (hProcess) {
             EnableWindow(g_hWndMain, FALSE);
             MSG waitMsg;
@@ -1080,13 +1082,21 @@ namespace {
                     DispatchMessageW(&waitMsg);
                 }
             }
+            gotExitCode = (GetExitCodeProcess(hProcess, &uninstallExitCode) != FALSE);
             CloseHandle(hProcess);
             EnableWindow(g_hWndMain, TRUE);
             SetActiveWindow(g_hWndMain);
         }
 
         // Ask for leftovers scan after uninstaller has finished
-        std::wstring askClean = L"Uninstaller finished.\n\nWould you like to perform a Deep Scan for leftover files and registry keys?";
+        std::wstring askClean;
+        if (gotExitCode && uninstallExitCode != 0) {
+            askClean = L"The uninstaller exited with code " + std::to_wstring(uninstallExitCode) +
+                L" (it may have been cancelled or encountered an error).\n\n"
+                L"Would you still like to perform a Deep Scan for leftover files and registry keys?";
+        } else {
+            askClean = L"Uninstaller finished.\n\nWould you like to perform a Deep Scan for leftover files and registry keys?";
+        }
         if (MessageBoxW(g_hWndMain, askClean.c_str(), L"Scan Leftovers", MB_YESNO | MB_ICONQUESTION) == IDYES) {
             std::vector<LeftoverItem> leftovers;
             bool completed = ScanProgressDialog::Show(g_hWndMain, *pApp, g_allApps, leftovers);
