@@ -73,7 +73,7 @@ jobs:
             throw "ISCC.exe not found after installing Inno Setup."
           }
           $numVer = ($env:VERSION -split '-')[0] + ".0"
-          & $iscc "/DMyAppVersion=$($env:VERSION)" "/DMyAppNumericVersion=$numVer" "installer\windows\Zero.iss"
+          & $iscc "/DMyAppVersion=$($env:VERSION)" "/DMyAppNumericVersion=$numVer" "src\platform\windows\Zero.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
       - name: Sign Windows Setup Installer (Optional)
