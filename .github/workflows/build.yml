@@ -6,7 +6,7 @@ env:
 on:
   push:
     branches: [ main, master ]
-    tags: [ 'v*' ]
+  create:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
@@ -14,6 +14,7 @@ on:
 jobs:
   build-windows:
     name: Windows (Portable & Setup)
+    if: github.event_name != 'create' || (github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -125,6 +126,7 @@ jobs:
 
   build-linux:
     name: Linux (Portable & Setup)
+    if: github.event_name != 'create' || (github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -185,6 +187,7 @@ jobs:
 
   build-macos:
     name: macOS (Portable & Setup)
+    if: github.event_name != 'create' || (github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v'))
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
